@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -156,11 +157,59 @@ func TestAccountStickyProxyUUIDLifecycle(t *testing.T) {
 	if has, err := egressRepo.HasEnabledIPv6StickyNode(ctx); err != nil || has {
 		t.Fatalf("HasEnabledIPv6StickyNode = %v, %v, want false, nil", has, err)
 	}
+	for _, p := range account.Providers() {
+		if has, err := egressRepo.HasEnabledIPv6StickyNodeForProvider(ctx, p); err != nil || has {
+			t.Fatalf("HasEnabledIPv6StickyNodeForProvider(%s) = %v, %v, want false, nil", p, has, err)
+		}
+	}
 
-	// 2. EnsureAllStickyProxyUUIDs backfills all 3 accounts across all pools idempotently.
+	// 2. Empty provider slices are no-ops; scoped EnsureProvidersStickyProxyUUIDs
+	// only backfills the requested provider pool and leaves other pools empty.
+	if updatedEmpty, err := accountRepo.EnsureProvidersStickyProxyUUIDs(ctx); err != nil || updatedEmpty != 0 {
+		t.Fatalf("EnsureProvidersStickyProxyUUIDs() = %d, %v, want 0, nil", updatedEmpty, err)
+	}
+	if clearedEmpty, err := accountRepo.ClearProvidersStickyProxyUUIDs(ctx); err != nil || clearedEmpty != 0 {
+		t.Fatalf("ClearProvidersStickyProxyUUIDs() = %d, %v, want 0, nil", clearedEmpty, err)
+	}
+
+	invMu.Lock()
+	invalidations = nil
+	invMu.Unlock()
+
+	updatedBuild, err := accountRepo.EnsureProvidersStickyProxyUUIDs(ctx, account.ProviderBuild)
+	if err != nil || updatedBuild != 1 {
+		t.Fatalf("EnsureProvidersStickyProxyUUIDs(Build) = %d, %v, want 1, nil", updatedBuild, err)
+	}
+	b1AfterScoped, err := accountRepo.Get(ctx, b1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w1AfterScoped, err := accountRepo.Get(ctx, w1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1AfterScoped, err := accountRepo.Get(ctx, c1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, parseErr := uuid.Parse(b1AfterScoped.StickyProxyUUID); parseErr != nil {
+		t.Fatalf("build account sticky UUID invalid: %q (%v)", b1AfterScoped.StickyProxyUUID, parseErr)
+	}
+	if w1AfterScoped.StickyProxyUUID != "" || c1AfterScoped.StickyProxyUUID != "" {
+		t.Fatalf("scoped Build backfill leaked to other pools: web=%q console=%q", w1AfterScoped.StickyProxyUUID, c1AfterScoped.StickyProxyUUID)
+	}
+	invMu.Lock()
+	buildInvalidations := append([]repository.InvalidationEvent(nil), invalidations...)
+	invalidations = nil
+	invMu.Unlock()
+	if len(buildInvalidations) != 1 || buildInvalidations[0].Provider != account.ProviderBuild || buildInvalidations[0].Kind != repository.InvalidationAccountStateChanged {
+		t.Fatalf("scoped Build invalidations = %+v, want single ProviderBuild event", buildInvalidations)
+	}
+
+	// EnsureAllStickyProxyUUIDs backfills the remaining 2 pools idempotently.
 	updated, err := accountRepo.EnsureAllStickyProxyUUIDs(ctx)
-	if err != nil || updated != 3 {
-		t.Fatalf("EnsureAllStickyProxyUUIDs = %d, %v, want 3, nil", updated, err)
+	if err != nil || updated != 2 {
+		t.Fatalf("EnsureAllStickyProxyUUIDs = %d, %v, want 2, nil", updated, err)
 	}
 	updatedAgain, err := accountRepo.EnsureAllStickyProxyUUIDs(ctx)
 	if err != nil || updatedAgain != 0 {
@@ -182,14 +231,56 @@ func TestAccountStickyProxyUUIDLifecycle(t *testing.T) {
 	}
 	invMu.Lock()
 	invalidationCount := len(invalidations)
+	invalidations = nil
 	invMu.Unlock()
 	if invalidationCount == 0 {
 		t.Fatal("expected InvalidationAccountStateChanged events after EnsureAllStickyProxyUUIDs")
 	}
 
-	// 3. Create enabled ipv6_sticky node -> new accounts auto-get UUID, re-imports preserve UUID.
-	_, err = egressRepo.CreateEgressNode(ctx, egress.Node{
+	// ClearProvidersStickyProxyUUIDs clears only the requested provider and emits invalidation.
+	clearedConsole, err := accountRepo.ClearProvidersStickyProxyUUIDs(ctx, account.ProviderConsole)
+	if err != nil || clearedConsole != 1 {
+		t.Fatalf("ClearProvidersStickyProxyUUIDs(Console) = %d, %v, want 1, nil", clearedConsole, err)
+	}
+	clearedConsoleAgain, err := accountRepo.ClearProvidersStickyProxyUUIDs(ctx, account.ProviderConsole)
+	if err != nil || clearedConsoleAgain != 0 {
+		t.Fatalf("second ClearProvidersStickyProxyUUIDs(Console) = %d, %v, want 0, nil", clearedConsoleAgain, err)
+	}
+	c1AfterClear, err := accountRepo.Get(ctx, c1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c1AfterClear.StickyProxyUUID != "" {
+		t.Fatalf("Console UUID not cleared: %q", c1AfterClear.StickyProxyUUID)
+	}
+	b1AfterClear, err := accountRepo.Get(ctx, b1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w1AfterClear, err := accountRepo.Get(ctx, w1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b1AfterClear.StickyProxyUUID == "" || w1AfterClear.StickyProxyUUID == "" {
+		t.Fatalf("ClearProvidersStickyProxyUUIDs(Console) touched other pools: build=%q web=%q", b1AfterClear.StickyProxyUUID, w1AfterClear.StickyProxyUUID)
+	}
+	invMu.Lock()
+	consoleClearInvalidations := append([]repository.InvalidationEvent(nil), invalidations...)
+	invMu.Unlock()
+	if len(consoleClearInvalidations) != 1 || consoleClearInvalidations[0].Provider != account.ProviderConsole || consoleClearInvalidations[0].Kind != repository.InvalidationAccountStateChanged {
+		t.Fatalf("Console clear invalidations = %+v, want single ProviderConsole event", consoleClearInvalidations)
+	}
+
+	// 3. Create enabled ipv6_sticky node on ScopeWeb -> ONLY ProviderWeb accounts auto-get UUID.
+	webStickyNode, err := egressRepo.CreateEgressNode(ctx, egress.Node{
 		Name: "sticky-node", Scope: egress.ScopeWeb, Enabled: true, ProxyMode: egress.ProxyModeIPv6Sticky,
+		EncryptedProxyURL: "enc-socks5",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	disabledBuildStickyNode, err := egressRepo.CreateEgressNode(ctx, egress.Node{
+		Name: "disabled-build-sticky", Scope: egress.ScopeBuild, Enabled: false, ProxyMode: egress.ProxyModeIPv6Sticky,
 		EncryptedProxyURL: "enc-socks5",
 	})
 	if err != nil {
@@ -197,6 +288,39 @@ func TestAccountStickyProxyUUIDLifecycle(t *testing.T) {
 	}
 	if has, err := egressRepo.HasEnabledIPv6StickyNode(ctx); err != nil || !has {
 		t.Fatalf("HasEnabledIPv6StickyNode = %v, %v, want true, nil", has, err)
+	}
+	if has, err := egressRepo.HasEnabledIPv6StickyNodeForProvider(ctx, account.ProviderWeb); err != nil || !has {
+		t.Fatalf("HasEnabledIPv6StickyNodeForProvider(Web) = %v, %v, want true, nil", has, err)
+	}
+	if has, err := egressRepo.HasEnabledIPv6StickyNodeForProvider(ctx, account.ProviderBuild); err != nil || has {
+		t.Fatalf("HasEnabledIPv6StickyNodeForProvider(Build) = %v, %v, want false, nil", has, err)
+	}
+	if has, err := egressRepo.HasEnabledIPv6StickyNodeForProvider(ctx, account.ProviderConsole); err != nil || has {
+		t.Fatalf("HasEnabledIPv6StickyNodeForProvider(Console) = %v, %v, want false, nil", has, err)
+	}
+	enabledScopes, allScopes, err := egressRepo.ListIPv6StickyNodeScopes(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(enabledScopes, []egress.Scope{egress.ScopeWeb}) {
+		t.Fatalf("enabledScopes = %v, want [grok_web]", enabledScopes)
+	}
+	if len(allScopes) != 2 || !slices.Contains(allScopes, egress.ScopeWeb) || !slices.Contains(allScopes, egress.ScopeBuild) {
+		t.Fatalf("allScopes = %v, want grok_web and grok_build", allScopes)
+	}
+	enabledByIDs, err := egressRepo.ListIPv6StickyNodeScopesByIDs(ctx, []uint64{webStickyNode.ID, disabledBuildStickyNode.ID}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(enabledByIDs, []egress.Scope{egress.ScopeWeb}) {
+		t.Fatalf("enabledByIDs = %v, want [grok_web]", enabledByIDs)
+	}
+	allByIDs, err := egressRepo.ListIPv6StickyNodeScopesByIDs(ctx, []uint64{webStickyNode.ID, disabledBuildStickyNode.ID}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(allByIDs) != 2 || !slices.Contains(allByIDs, egress.ScopeWeb) || !slices.Contains(allByIDs, egress.ScopeBuild) {
+		t.Fatalf("allByIDs = %v, want grok_web and grok_build", allByIDs)
 	}
 
 	w2, _, err := accountRepo.UpsertByIdentity(ctx, account.Credential{
@@ -207,6 +331,24 @@ func TestAccountStickyProxyUUIDLifecycle(t *testing.T) {
 	}
 	if _, err := uuid.Parse(w2.StickyProxyUUID); err != nil {
 		t.Fatalf("auto-assigned UUID on UpsertByIdentity invalid: %q (%v)", w2.StickyProxyUUID, err)
+	}
+	c2, _, err := accountRepo.UpsertByIdentity(ctx, account.Credential{
+		Provider: account.ProviderConsole, Name: "console-2", SourceKey: "console-2", EncryptedAccessToken: "tok-c2", Enabled: true, AuthStatus: account.AuthStatusActive,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c2.StickyProxyUUID != "" {
+		t.Fatalf("Console UpsertByIdentity unexpectedly auto-assigned UUID %q while only Web has ipv6_sticky", c2.StickyProxyUUID)
+	}
+	b2, _, err := accountRepo.UpsertByIdentity(ctx, account.Credential{
+		Provider: account.ProviderBuild, Name: "build-2", SourceKey: "build-2", EncryptedAccessToken: "tok-b2", Enabled: true, AuthStatus: account.AuthStatusActive,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b2.StickyProxyUUID != "" {
+		t.Fatalf("Build UpsertByIdentity unexpectedly auto-assigned UUID %q while Build ipv6_sticky is disabled", b2.StickyProxyUUID)
 	}
 
 	// Re-importing web-2 preserves its existing UUID.
@@ -220,10 +362,12 @@ func TestAccountStickyProxyUUIDLifecycle(t *testing.T) {
 		t.Fatalf("re-import changed UUID from %q to %q", w2.StickyProxyUUID, w2Reimported.StickyProxyUUID)
 	}
 
-	// UpsertManyByIdentity auto-assigns UUIDs for new accounts and preserves existing ones.
+	// UpsertManyByIdentity auto-assigns UUIDs only for providers with enabled ipv6_sticky and preserves existing ones.
 	manyResults, err := accountRepo.UpsertManyByIdentity(ctx, []account.Credential{
 		{Provider: account.ProviderWeb, Name: "web-3", SourceKey: "web-3", EncryptedAccessToken: "tok-w3", Enabled: true, AuthStatus: account.AuthStatusActive},
 		{Provider: account.ProviderWeb, Name: "web-2-batch", SourceKey: "web-2", EncryptedAccessToken: "tok-w2-batch", Enabled: true, AuthStatus: account.AuthStatusActive},
+		{Provider: account.ProviderConsole, Name: "console-3", SourceKey: "console-3", EncryptedAccessToken: "tok-c3", Enabled: true, AuthStatus: account.AuthStatusActive},
+		{Provider: account.ProviderBuild, Name: "build-3", SourceKey: "build-3", EncryptedAccessToken: "tok-b3", Enabled: true, AuthStatus: account.AuthStatusActive},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -236,11 +380,33 @@ func TestAccountStickyProxyUUIDLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	c3Loaded, err := accountRepo.Get(ctx, manyResults[2].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b3Loaded, err := accountRepo.Get(ctx, manyResults[3].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := uuid.Parse(w3Loaded.StickyProxyUUID); err != nil {
-		t.Fatalf("UpsertManyByIdentity failed to auto-assign UUID: %q", w3Loaded.StickyProxyUUID)
+		t.Fatalf("UpsertManyByIdentity failed to auto-assign UUID for Web: %q", w3Loaded.StickyProxyUUID)
 	}
 	if w2AfterBatch.StickyProxyUUID != w2.StickyProxyUUID {
 		t.Fatalf("UpsertManyByIdentity overwrote existing UUID: got %q, want %q", w2AfterBatch.StickyProxyUUID, w2.StickyProxyUUID)
+	}
+	if c3Loaded.StickyProxyUUID != "" || b3Loaded.StickyProxyUUID != "" {
+		t.Fatalf("UpsertManyByIdentity leaked UUID to non-active pools: console=%q build=%q", c3Loaded.StickyProxyUUID, b3Loaded.StickyProxyUUID)
+	}
+
+	// Enabling an asset scope node (ScopeConsoleAsset) activates ProviderConsole.
+	if _, err := egressRepo.CreateEgressNode(ctx, egress.Node{
+		Name: "console-asset-sticky", Scope: egress.ScopeConsoleAsset, Enabled: true, ProxyMode: egress.ProxyModeIPv6Sticky,
+		EncryptedProxyURL: "enc-socks5",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := egressRepo.HasEnabledIPv6StickyNodeForProvider(ctx, account.ProviderConsole); err != nil || !has {
+		t.Fatalf("HasEnabledIPv6StickyNodeForProvider(Console via ScopeConsoleAsset) = %v, %v, want true, nil", has, err)
 	}
 
 	// 4. Update preserves existing StickyProxyUUID even when caller passes empty string.

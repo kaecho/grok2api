@@ -16,12 +16,24 @@ import (
 
 const stickyProxyUUIDBackfillBatchSize = 500
 
+var _ repository.StickyProxyUUIDRepository = (*AccountRepository)(nil)
+
 // EnsureAllStickyProxyUUIDs assigns a unique UUID v4 to every account across
-// all provider pools whose sticky_proxy_uuid is currently empty. Conditional
-// per-row updates keep concurrent backfills and rotations safe.
+// all provider pools whose sticky_proxy_uuid is currently empty.
 func (r *AccountRepository) EnsureAllStickyProxyUUIDs(ctx context.Context) (int64, error) {
+	return r.EnsureProvidersStickyProxyUUIDs(ctx, account.Providers()...)
+}
+
+// EnsureProvidersStickyProxyUUIDs assigns a unique UUID v4 to every account in
+// the supplied provider pools whose sticky_proxy_uuid is currently empty.
+// Conditional per-row updates keep concurrent backfills and rotations safe.
+func (r *AccountRepository) EnsureProvidersStickyProxyUUIDs(ctx context.Context, providers ...account.Provider) (int64, error) {
+	providerNames := uniqueValidProviderNames(providers)
+	if len(providerNames) == 0 {
+		return 0, nil
+	}
 	var totalUpdated int64
-	affectedProviders := make(map[account.Provider]struct{}, 3)
+	affectedProviders := make(map[account.Provider]struct{}, len(providerNames))
 	var afterID uint64
 	for {
 		var rows []struct {
@@ -31,7 +43,7 @@ func (r *AccountRepository) EnsureAllStickyProxyUUIDs(ctx context.Context) (int6
 		if err := r.db.db.WithContext(ctx).
 			Model(&accountModel{}).
 			Select("id", "provider").
-			Where("id > ? AND sticky_proxy_uuid = ''", afterID).
+			Where("id > ? AND provider IN ? AND sticky_proxy_uuid = ''", afterID, providerNames).
 			Order("id ASC").
 			Limit(stickyProxyUUIDBackfillBatchSize).
 			Find(&rows).Error; err != nil {
@@ -43,7 +55,7 @@ func (r *AccountRepository) EnsureAllStickyProxyUUIDs(ctx context.Context) (int6
 		afterID = rows[len(rows)-1].ID
 		now := time.Now().UTC()
 		var batchUpdated int64
-		batchProviders := make(map[account.Provider]struct{}, 3)
+		batchProviders := make(map[account.Provider]struct{}, len(providerNames))
 		if err := r.db.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			for _, row := range rows {
 				result := tx.Model(&accountModel{}).
@@ -72,13 +84,97 @@ func (r *AccountRepository) EnsureAllStickyProxyUUIDs(ctx context.Context) (int6
 			break
 		}
 	}
-	for providerValue := range affectedProviders {
+	for _, providerName := range providerNames {
+		providerValue := account.Provider(providerName)
+		if _, affected := affectedProviders[providerValue]; !affected {
+			continue
+		}
 		r.notifyInvalidation(ctx, repository.InvalidationEvent{
 			Kind:     repository.InvalidationAccountStateChanged,
 			Provider: providerValue,
 		})
 	}
 	return totalUpdated, nil
+}
+
+// ClearProvidersStickyProxyUUIDs clears sticky_proxy_uuid in bounded batches for
+// accounts belonging to the supplied provider pools.
+func (r *AccountRepository) ClearProvidersStickyProxyUUIDs(ctx context.Context, providers ...account.Provider) (int64, error) {
+	providerNames := uniqueValidProviderNames(providers)
+	if len(providerNames) == 0 {
+		return 0, nil
+	}
+	var totalCleared int64
+	affectedProviders := make(map[account.Provider]struct{}, len(providerNames))
+	var afterID uint64
+	for {
+		var rows []struct {
+			ID       uint64
+			Provider string
+		}
+		if err := r.db.db.WithContext(ctx).
+			Model(&accountModel{}).
+			Select("id", "provider").
+			Where("id > ? AND provider IN ? AND sticky_proxy_uuid <> ''", afterID, providerNames).
+			Order("id ASC").
+			Limit(stickyProxyUUIDBackfillBatchSize).
+			Find(&rows).Error; err != nil {
+			return totalCleared, mapError(err)
+		}
+		if len(rows) == 0 {
+			break
+		}
+		afterID = rows[len(rows)-1].ID
+		now := time.Now().UTC()
+		idsByProvider := make(map[string][]uint64, len(providerNames))
+		for _, row := range rows {
+			idsByProvider[row.Provider] = append(idsByProvider[row.Provider], row.ID)
+		}
+		var batchCleared int64
+		batchProviders := make(map[account.Provider]struct{}, len(providerNames))
+		if err := r.db.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			for _, providerName := range providerNames {
+				ids := idsByProvider[providerName]
+				if len(ids) == 0 {
+					continue
+				}
+				result := tx.Model(&accountModel{}).
+					Where("id IN ? AND sticky_proxy_uuid <> ''", ids).
+					Updates(map[string]any{
+						"sticky_proxy_uuid": "",
+						"updated_at":        now,
+					})
+				if result.Error != nil {
+					return result.Error
+				}
+				if result.RowsAffected > 0 {
+					batchCleared += result.RowsAffected
+					batchProviders[account.Provider(providerName)] = struct{}{}
+				}
+			}
+			return nil
+		}); err != nil {
+			return totalCleared, mapError(err)
+		}
+		totalCleared += batchCleared
+		for providerValue := range batchProviders {
+			affectedProviders[providerValue] = struct{}{}
+		}
+		if len(rows) < stickyProxyUUIDBackfillBatchSize {
+			break
+		}
+	}
+	for _, providerName := range providerNames {
+		providerValue := account.Provider(providerName)
+		if _, affected := affectedProviders[providerValue]; !affected {
+			continue
+		}
+		r.notifyInvalidation(ctx, repository.InvalidationEvent{
+			Kind:     repository.InvalidationAccountStateChanged,
+			Provider: providerValue,
+		})
+	}
+	return totalCleared, nil
 }
 
 // EnsureAccountStickyProxyUUID lazily binds a UUID v4 to one account if empty.
@@ -255,4 +351,18 @@ func uniqueSortedAccountIDs(values []uint64) []uint64 {
 	}
 	slices.Sort(sorted)
 	return slices.Compact(sorted)
+}
+
+func uniqueValidProviderNames(values []account.Provider) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(values))
+	for _, value := range values {
+		if value.IsValid() {
+			names = append(names, string(value))
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
 }

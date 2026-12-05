@@ -15,6 +15,7 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/infra/persistence/relational"
 	"github.com/chenyme/grok2api/backend/internal/infra/security"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 func newEgressHTTPTestRouter(t *testing.T) (*gin.Engine, *relational.AccountRepository) {
@@ -46,12 +47,21 @@ func TestEgressHTTPContractIPv6StickyModeAndBackfill(t *testing.T) {
 	ctx := context.Background()
 	router, accounts := newEgressHTTPTestRouter(t)
 
+	var webAccIDs []uint64
 	for _, name := range []string{"acc-1", "acc-2"} {
-		if _, _, err := accounts.UpsertByIdentity(ctx, accountdomain.Credential{
+		created, _, err := accounts.UpsertByIdentity(ctx, accountdomain.Credential{
 			Provider: accountdomain.ProviderWeb, Name: name, SourceKey: name, EncryptedAccessToken: "tok-" + name, Enabled: true, AuthStatus: accountdomain.AuthStatusActive,
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatal(err)
 		}
+		webAccIDs = append(webAccIDs, created.ID)
+	}
+	consoleAcc, _, err := accounts.UpsertByIdentity(ctx, accountdomain.Credential{
+		Provider: accountdomain.ProviderConsole, Name: "console-1", SourceKey: "console-1", EncryptedAccessToken: "tok-console-1", Enabled: true, AuthStatus: accountdomain.AuthStatusActive,
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	// 1. Invalid URL for ipv6_sticky returns 400 invalidIPv6StickyProxy.
@@ -99,8 +109,15 @@ func TestEgressHTTPContractIPv6StickyModeAndBackfill(t *testing.T) {
 	if created.Data.ProxyMode != "ipv6_sticky" || created.Data.ProxyPool || !created.Data.AccountBoundProxy || created.Data.BackfilledUUIDs != 2 {
 		t.Fatalf("created payload = %+v", created.Data)
 	}
+	consoleAfterWebSticky, err := accounts.Get(ctx, consoleAcc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if consoleAfterWebSticky.StickyProxyUUID != "" {
+		t.Fatalf("grok_web ipv6_sticky create leaked UUID to Console account: %q", consoleAfterWebSticky.StickyProxyUUID)
+	}
 
-	// 3. Disable via batch PATCH, seed a new account, then batch enable -> returns backfilledUuids=1.
+	// 3. Disable via batch PATCH, seed one Build + one Web account, then batch enable -> returns backfilledUuids=1 (Web only).
 	nodeID, err := strconv.ParseUint(created.Data.ID, 10, 64)
 	if err != nil || nodeID == 0 {
 		t.Fatalf("invalid created node ID %q", created.Data.ID)
@@ -114,11 +131,19 @@ func TestEgressHTTPContractIPv6StickyModeAndBackfill(t *testing.T) {
 		t.Fatalf("batch disable status = %d body=%s", rec.Code, rec.Body.String())
 	}
 
-	if _, _, err := accounts.UpsertByIdentity(ctx, accountdomain.Credential{
+	buildAcc, _, err := accounts.UpsertByIdentity(ctx, accountdomain.Credential{
 		Provider: accountdomain.ProviderBuild, Name: "acc-3", SourceKey: "acc-3", EncryptedAccessToken: "tok-acc-3", Enabled: true, AuthStatus: accountdomain.AuthStatusActive,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
+	webAcc3, _, err := accounts.UpsertByIdentity(ctx, accountdomain.Credential{
+		Provider: accountdomain.ProviderWeb, Name: "acc-4", SourceKey: "acc-4", EncryptedAccessToken: "tok-acc-4", Enabled: true, AuthStatus: accountdomain.AuthStatusActive,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	webAccIDs = append(webAccIDs, webAcc3.ID)
 
 	enableBody := `{"ids":["` + created.Data.ID + `"],"enabled":true}`
 	req = httptest.NewRequest(http.MethodPatch, "/api/admin/v1/egress-nodes/batch", bytes.NewBufferString(enableBody))
@@ -139,5 +164,36 @@ func TestEgressHTTPContractIPv6StickyModeAndBackfill(t *testing.T) {
 	}
 	if batchResp.Data.Updated != 1 || batchResp.Data.BackfilledUUIDs != 1 {
 		t.Fatalf("batch enable payload = %+v", batchResp.Data)
+	}
+	buildAfterBatch, err := accounts.Get(ctx, buildAcc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if buildAfterBatch.StickyProxyUUID != "" {
+		t.Fatalf("batch enable on grok_web leaked UUID to Build account: %q", buildAfterBatch.StickyProxyUUID)
+	}
+	web3AfterBatch, err := accounts.Get(ctx, webAcc3.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := uuid.Parse(web3AfterBatch.StickyProxyUUID); err != nil {
+		t.Fatalf("batch enable did not backfill new Web account: %q (%v)", web3AfterBatch.StickyProxyUUID, err)
+	}
+
+	// 4. Deleting the last grok_web ipv6_sticky node clears Web sticky UUIDs.
+	req = httptest.NewRequest(http.MethodDelete, "/api/admin/v1/egress-nodes/"+created.Data.ID, nil)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete ipv6_sticky status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	for _, id := range webAccIDs {
+		loaded, getErr := accounts.Get(ctx, id)
+		if getErr != nil {
+			t.Fatal(getErr)
+		}
+		if loaded.StickyProxyUUID != "" {
+			t.Fatalf("Web account %d sticky UUID not cleared after deleting last ipv6_sticky node: %q", id, loaded.StickyProxyUUID)
+		}
 	}
 }

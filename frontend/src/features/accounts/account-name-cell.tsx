@@ -38,7 +38,7 @@ function accountLinks(account: AccountDTO): LinkedAccountDTO[] {
   return [...links].sort((left, right) => providerOrder[left.provider] - providerOrder[right.provider] || left.id.localeCompare(right.id));
 }
 
-export function AccountNameCell({ account }: { account: AccountDTO }) {
+export function AccountNameCell({ account, showStickyUuid = false }: { account: AccountDTO; showStickyUuid?: boolean }) {
   const { t, i18n } = useTranslation();
   const links = accountLinks(account);
   const providerLabel = (provider: AccountProvider) => provider === "grok_build"
@@ -147,7 +147,7 @@ export function AccountNameCell({ account }: { account: AccountDTO }) {
             </Tooltip>
           </>
         ) : null}
-        {account.stickyProxyUuid ? (
+        {showStickyUuid && account.stickyProxyUuid ? (
           <>
             <span className="mx-2 h-3 w-px shrink-0 bg-border" aria-hidden="true" />
             <Tooltip>

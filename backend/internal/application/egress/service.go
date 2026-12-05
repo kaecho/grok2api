@@ -139,14 +139,16 @@ type Service struct {
 	autoAssignMaxMigrationShare float64
 }
 
-// StickyUUIDBackfiller assigns unique UUIDs to all pool accounts lacking one
-// when IPv6 sticky proxy mode is enabled or started.
+// StickyUUIDBackfiller manages per-provider IPv6 sticky proxy UUID backfills
+// and stale-UUID cleanup when IPv6 sticky egress nodes change.
 type StickyUUIDBackfiller interface {
-	EnsureAllStickyProxyUUIDs(context.Context) (int64, error)
+	EnsureProvidersStickyProxyUUIDs(context.Context, ...accountdomain.Provider) (int64, error)
+	ClearProvidersStickyProxyUUIDs(context.Context, ...accountdomain.Provider) (int64, error)
 }
 
-type ipv6StickyNodeDetector interface {
-	HasEnabledIPv6StickyNode(context.Context) (bool, error)
+type ipv6StickyScopeInspector interface {
+	ListIPv6StickyNodeScopes(context.Context) ([]domain.Scope, []domain.Scope, error)
+	ListIPv6StickyNodeScopesByIDs(context.Context, []uint64, bool) ([]domain.Scope, error)
 }
 
 type proxyProfileModeCheckedUpdater interface {
@@ -307,43 +309,184 @@ func (s *Service) SetStickyUUIDBackfiller(value StickyUUIDBackfiller) {
 	s.mu.Unlock()
 }
 
-func (s *Service) ensureStickyUUIDs(ctx context.Context) (int64, error) {
+func (s *Service) stickyUUIDBackfiller() StickyUUIDBackfiller {
 	s.mu.RLock()
 	backfiller := s.stickyBackfiller
 	s.mu.RUnlock()
-	if backfiller == nil {
+	return backfiller
+}
+
+func (s *Service) ensureProvidersStickyUUIDs(ctx context.Context, providers ...accountdomain.Provider) (int64, error) {
+	backfiller := s.stickyUUIDBackfiller()
+	if backfiller == nil || len(providers) == 0 {
 		return 0, nil
 	}
-	return backfiller.EnsureAllStickyProxyUUIDs(ctx)
+	return backfiller.EnsureProvidersStickyProxyUUIDs(ctx, providers...)
 }
 
-// EnsureStickyUUIDsIfActive backfills missing sticky proxy UUIDs across all
-// account pools when at least one enabled ipv6_sticky egress node exists.
+func (s *Service) clearProvidersStickyUUIDs(ctx context.Context, providers ...accountdomain.Provider) (int64, error) {
+	backfiller := s.stickyUUIDBackfiller()
+	if backfiller == nil || len(providers) == 0 {
+		return 0, nil
+	}
+	return backfiller.ClearProvidersStickyProxyUUIDs(ctx, providers...)
+}
+
+// EnsureStickyUUIDsIfActive reconciles sticky proxy UUIDs strictly per provider
+// pool: providers with at least one enabled ipv6_sticky node are backfilled,
+// providers with zero ipv6_sticky nodes (enabled or disabled) have stale UUIDs
+// cleared, and providers with only disabled ipv6_sticky nodes are left intact.
 func (s *Service) EnsureStickyUUIDsIfActive(ctx context.Context) (int64, error) {
-	active, err := s.hasEnabledIPv6StickyNode(ctx)
-	if err != nil || !active {
+	if s.stickyUUIDBackfiller() == nil {
+		return 0, nil
+	}
+	activeProviders, zeroStickyProviders, err := s.ipv6StickyProviderStates(ctx)
+	if err != nil {
 		return 0, err
 	}
-	return s.ensureStickyUUIDs(ctx)
-}
-
-func (s *Service) hasEnabledIPv6StickyNode(ctx context.Context) (bool, error) {
-	if s == nil || s.repository == nil {
-		return false, nil
-	}
-	if detector, ok := s.repository.(ipv6StickyNodeDetector); ok {
-		return detector.HasEnabledIPv6StickyNode(ctx)
-	}
-	nodes, err := s.repository.ListEgressNodes(ctx, "", repository.SortQuery{})
-	if err != nil {
-		return false, err
-	}
-	for _, node := range nodes {
-		if node.Enabled && node.EffectiveProxyMode() == domain.ProxyModeIPv6Sticky {
-			return true, nil
+	var backfilled int64
+	if len(activeProviders) > 0 {
+		backfilled, err = s.ensureProvidersStickyUUIDs(ctx, activeProviders...)
+		if err != nil {
+			return backfilled, err
 		}
 	}
-	return false, nil
+	if len(zeroStickyProviders) > 0 {
+		if _, err = s.clearProvidersStickyUUIDs(ctx, zeroStickyProviders...); err != nil {
+			return backfilled, err
+		}
+	}
+	return backfilled, nil
+}
+
+func (s *Service) clearProvidersStickyUUIDsIfNoneRemain(ctx context.Context, candidates ...accountdomain.Provider) error {
+	if s.stickyUUIDBackfiller() == nil || len(candidates) == 0 {
+		return nil
+	}
+	_, zeroStickyProviders, err := s.ipv6StickyProviderStates(ctx)
+	if err != nil {
+		return err
+	}
+	if len(zeroStickyProviders) == 0 {
+		return nil
+	}
+	zeroSet := make(map[accountdomain.Provider]struct{}, len(zeroStickyProviders))
+	for _, provider := range zeroStickyProviders {
+		zeroSet[provider] = struct{}{}
+	}
+	toClear := make([]accountdomain.Provider, 0, len(candidates))
+	seen := make(map[accountdomain.Provider]struct{}, len(candidates))
+	for _, provider := range candidates {
+		if _, isZero := zeroSet[provider]; !isZero {
+			continue
+		}
+		if _, dup := seen[provider]; dup {
+			continue
+		}
+		seen[provider] = struct{}{}
+		toClear = append(toClear, provider)
+	}
+	if len(toClear) == 0 {
+		return nil
+	}
+	_, err = s.clearProvidersStickyUUIDs(ctx, toClear...)
+	return err
+}
+
+func (s *Service) ipv6StickyProviderStates(ctx context.Context) (activeProviders []accountdomain.Provider, zeroStickyProviders []accountdomain.Provider, err error) {
+	if s == nil || s.repository == nil {
+		return nil, nil, nil
+	}
+	var enabledScopes, allScopes []domain.Scope
+	if inspector, ok := s.repository.(ipv6StickyScopeInspector); ok {
+		enabledScopes, allScopes, err = inspector.ListIPv6StickyNodeScopes(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		nodes, listErr := s.repository.ListEgressNodes(ctx, "", repository.SortQuery{})
+		if listErr != nil {
+			return nil, nil, listErr
+		}
+		for _, node := range nodes {
+			if node.EffectiveProxyMode() != domain.ProxyModeIPv6Sticky {
+				continue
+			}
+			allScopes = append(allScopes, node.Scope)
+			if node.Enabled {
+				enabledScopes = append(enabledScopes, node.Scope)
+			}
+		}
+	}
+	enabledByProvider := make(map[accountdomain.Provider]bool, 3)
+	for _, scope := range enabledScopes {
+		if provider, ok := domain.ProviderForScope(scope); ok {
+			enabledByProvider[provider] = true
+		}
+	}
+	anyByProvider := make(map[accountdomain.Provider]bool, 3)
+	for _, scope := range allScopes {
+		if provider, ok := domain.ProviderForScope(scope); ok {
+			anyByProvider[provider] = true
+		}
+	}
+	for _, provider := range accountdomain.Providers() {
+		if enabledByProvider[provider] {
+			activeProviders = append(activeProviders, provider)
+		} else if !anyByProvider[provider] {
+			zeroStickyProviders = append(zeroStickyProviders, provider)
+		}
+	}
+	return activeProviders, zeroStickyProviders, nil
+}
+
+func (s *Service) ipv6StickyProvidersForNodeIDs(ctx context.Context, ids []uint64, enabledOnly bool) ([]accountdomain.Provider, error) {
+	if s == nil || s.repository == nil || len(ids) == 0 {
+		return nil, nil
+	}
+	var scopes []domain.Scope
+	if inspector, ok := s.repository.(ipv6StickyScopeInspector); ok {
+		var err error
+		scopes, err = inspector.ListIPv6StickyNodeScopesByIDs(ctx, ids, enabledOnly)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		nodes, err := s.repository.ListEgressNodes(ctx, "", repository.SortQuery{})
+		if err != nil {
+			return nil, err
+		}
+		idSet := make(map[uint64]struct{}, len(ids))
+		for _, id := range ids {
+			idSet[id] = struct{}{}
+		}
+		for _, node := range nodes {
+			if _, matched := idSet[node.ID]; !matched {
+				continue
+			}
+			if node.EffectiveProxyMode() != domain.ProxyModeIPv6Sticky {
+				continue
+			}
+			if enabledOnly && !node.Enabled {
+				continue
+			}
+			scopes = append(scopes, node.Scope)
+		}
+	}
+	providers := make([]accountdomain.Provider, 0, 3)
+	seen := make(map[accountdomain.Provider]struct{}, 3)
+	for _, scope := range scopes {
+		provider, ok := domain.ProviderForScope(scope)
+		if !ok {
+			continue
+		}
+		if _, dup := seen[provider]; dup {
+			continue
+		}
+		seen[provider] = struct{}{}
+		providers = append(providers, provider)
+	}
+	return providers, nil
 }
 
 func (s *Service) ListQualityLeases(ctx context.Context, limit int, cursor *accountdomain.EgressLeaseBlockCursor) ([]accountdomain.EgressLeaseBlock, error) {
@@ -567,9 +710,11 @@ func (s *Service) CreateWithBackfill(ctx context.Context, input Input) (domain.P
 	s.forgetClearance(created.ID)
 	var backfilled int64
 	if created.Enabled && created.EffectiveProxyMode() == domain.ProxyModeIPv6Sticky {
-		backfilled, err = s.ensureStickyUUIDs(ctx)
-		if err != nil {
-			return s.publicNode(created), backfilled, err
+		if provider, ok := domain.ProviderForScope(created.Scope); ok {
+			backfilled, err = s.ensureProvidersStickyUUIDs(ctx, provider)
+			if err != nil {
+				return s.publicNode(created), backfilled, err
+			}
 		}
 	}
 	return s.publicNode(created), backfilled, nil
@@ -622,9 +767,21 @@ func (s *Service) UpdateWithBackfill(ctx context.Context, id uint64, input Input
 	}
 	var backfilled int64
 	if updated.Enabled && updated.EffectiveProxyMode() == domain.ProxyModeIPv6Sticky {
-		backfilled, err = s.ensureStickyUUIDs(ctx)
-		if err != nil {
-			return s.publicNode(updated), backfilled, err
+		if provider, ok := domain.ProviderForScope(updated.Scope); ok {
+			backfilled, err = s.ensureProvidersStickyUUIDs(ctx, provider)
+			if err != nil {
+				return s.publicNode(updated), backfilled, err
+			}
+		}
+	}
+	if previousMode == domain.ProxyModeIPv6Sticky {
+		if oldProvider, ok := domain.ProviderForScope(previousScope); ok {
+			newProvider, newOK := domain.ProviderForScope(updated.Scope)
+			if updated.EffectiveProxyMode() != domain.ProxyModeIPv6Sticky || !newOK || newProvider != oldProvider {
+				if clearErr := s.clearProvidersStickyUUIDsIfNoneRemain(ctx, oldProvider); clearErr != nil {
+					return s.publicNode(updated), backfilled, clearErr
+				}
+			}
 		}
 	}
 	return s.publicNode(updated), backfilled, nil
@@ -973,10 +1130,16 @@ func (s *Service) UpdateManyEnabledWithBackfill(ctx context.Context, nodeIDs []u
 				if clearErr := s.clearQualityLeasesForNodes(ctx, ids); clearErr != nil {
 					return updated, 0, clearErr
 				}
-			} else {
-				backfilled, err = s.EnsureStickyUUIDsIfActive(ctx)
-				if err != nil {
-					return updated, backfilled, err
+			} else if s.stickyUUIDBackfiller() != nil {
+				providers, listErr := s.ipv6StickyProvidersForNodeIDs(ctx, ids, true)
+				if listErr != nil {
+					return updated, 0, listErr
+				}
+				if len(providers) > 0 {
+					backfilled, err = s.ensureProvidersStickyUUIDs(ctx, providers...)
+					if err != nil {
+						return updated, backfilled, err
+					}
 				}
 			}
 		}
@@ -984,6 +1147,8 @@ func (s *Service) UpdateManyEnabledWithBackfill(ctx context.Context, nodeIDs []u
 	}
 
 	updated := 0
+	var enabledStickyProviders []accountdomain.Provider
+	seenProviders := make(map[accountdomain.Provider]struct{}, 3)
 	for _, id := range ids {
 		node, err := s.repository.GetEgressNode(ctx, id)
 		if errors.Is(err, repository.ErrNotFound) {
@@ -1001,15 +1166,23 @@ func (s *Service) UpdateManyEnabledWithBackfill(ctx context.Context, nodeIDs []u
 		}
 		s.forgetClearance(id)
 		updated++
+		if enabled && node.EffectiveProxyMode() == domain.ProxyModeIPv6Sticky {
+			if provider, ok := domain.ProviderForScope(node.Scope); ok {
+				if _, dup := seenProviders[provider]; !dup {
+					seenProviders[provider] = struct{}{}
+					enabledStickyProviders = append(enabledStickyProviders, provider)
+				}
+			}
+		}
 	}
 	var backfilled int64
 	if !enabled && updated > 0 {
 		if err := s.clearQualityLeasesForNodes(ctx, ids); err != nil {
 			return updated, 0, err
 		}
-	} else if enabled && updated > 0 {
+	} else if enabled && updated > 0 && len(enabledStickyProviders) > 0 {
 		var backfillErr error
-		backfilled, backfillErr = s.EnsureStickyUUIDsIfActive(ctx)
+		backfilled, backfillErr = s.ensureProvidersStickyUUIDs(ctx, enabledStickyProviders...)
 		if backfillErr != nil {
 			return updated, backfilled, backfillErr
 		}
@@ -1026,6 +1199,21 @@ func (s *Service) clearQualityLeasesForNodes(ctx context.Context, nodeIDs []uint
 }
 
 func (s *Service) Delete(ctx context.Context, id uint64) error {
+	var cleanupProvider accountdomain.Provider
+	if s.stickyUUIDBackfiller() != nil {
+		existing, getErr := s.repository.GetEgressNode(ctx, id)
+		if errors.Is(getErr, repository.ErrNotFound) {
+			return ErrNotFound
+		}
+		if getErr != nil {
+			return getErr
+		}
+		if existing.EffectiveProxyMode() == domain.ProxyModeIPv6Sticky {
+			if provider, ok := domain.ProviderForScope(existing.Scope); ok {
+				cleanupProvider = provider
+			}
+		}
+	}
 	err := s.repository.DeleteEgressNode(ctx, id)
 	if errors.Is(err, repository.ErrNotFound) {
 		return ErrNotFound
@@ -1033,6 +1221,11 @@ func (s *Service) Delete(ctx context.Context, id uint64) error {
 	if err == nil {
 		s.forgetClearance(id)
 		s.invalidateOperationsConfig()
+		if cleanupProvider != "" {
+			if clearErr := s.clearProvidersStickyUUIDsIfNoneRemain(ctx, cleanupProvider); clearErr != nil {
+				return clearErr
+			}
+		}
 	}
 	return err
 }
@@ -1046,6 +1239,14 @@ func (s *Service) DeleteMany(ctx context.Context, nodeIDs []uint64) (int, error)
 		return 0, fmt.Errorf("%w: 代理节点参数无效", ErrInvalidInput)
 	}
 	if batch, ok := s.repository.(BatchNodeDeleter); ok {
+		var cleanupProviders []accountdomain.Provider
+		if s.stickyUUIDBackfiller() != nil {
+			var listErr error
+			cleanupProviders, listErr = s.ipv6StickyProvidersForNodeIDs(ctx, ids, false)
+			if listErr != nil {
+				return 0, listErr
+			}
+		}
 		deleted, err := batch.DeleteEgressNodes(ctx, ids)
 		if err != nil {
 			return 0, err
@@ -1054,6 +1255,11 @@ func (s *Service) DeleteMany(ctx context.Context, nodeIDs []uint64) (int, error)
 			s.forgetClearance(id)
 		}
 		s.invalidateOperationsConfig()
+		if deleted > 0 && len(cleanupProviders) > 0 {
+			if clearErr := s.clearProvidersStickyUUIDsIfNoneRemain(ctx, cleanupProviders...); clearErr != nil {
+				return deleted, clearErr
+			}
+		}
 		return deleted, nil
 	}
 
@@ -1106,6 +1312,9 @@ func (s *Service) DeleteUnhealthy(ctx context.Context) (int, error) {
 		}
 		if len(ids) > 0 {
 			s.invalidateOperationsConfig()
+			if clearErr := s.clearProvidersStickyUUIDsIfNoneRemain(ctx, accountdomain.Providers()...); clearErr != nil {
+				return len(ids), clearErr
+			}
 		}
 		return len(ids), nil
 	}

@@ -1256,7 +1256,7 @@ func linkedWebEgressIdentity(stored, sourceKey string) string {
 func (r *AccountRepository) UpsertByIdentity(ctx context.Context, value account.Credential) (account.Credential, bool, error) {
 	var result repository.AccountUpsertResult
 	err := r.db.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		stickyActive, err := hasEnabledIPv6StickyNode(tx)
+		stickyActive, err := hasEnabledIPv6StickyNodeForProvider(tx, value.Provider)
 		if err != nil {
 			return err
 		}
@@ -1277,9 +1277,16 @@ func (r *AccountRepository) UpsertManyByIdentity(ctx context.Context, values []a
 	}
 	results := make([]repository.AccountUpsertResult, len(values))
 	err := r.db.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		stickyActive, err := hasEnabledIPv6StickyNode(tx)
-		if err != nil {
-			return err
+		stickyActiveByProvider := make(map[account.Provider]bool, 3)
+		for _, value := range values {
+			if _, checked := stickyActiveByProvider[value.Provider]; checked {
+				continue
+			}
+			active, err := hasEnabledIPv6StickyNodeForProvider(tx, value.Provider)
+			if err != nil {
+				return err
+			}
+			stickyActiveByProvider[value.Provider] = active
 		}
 		identityKeys := make([]string, 0, len(values))
 		sourceKeysByProvider := make(map[account.Provider][]string)
@@ -1325,7 +1332,7 @@ func (r *AccountRepository) UpsertManyByIdentity(ctx context.Context, values []a
 			if foundByIdentity || foundBySource {
 				current = &existing
 			}
-			result, stored, err := upsertKnownAccountByIdentity(tx, value, current, stickyActive)
+			result, stored, err := upsertKnownAccountByIdentity(tx, value, current, stickyActiveByProvider[value.Provider])
 			if err != nil {
 				return err
 			}

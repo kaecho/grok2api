@@ -2,6 +2,14 @@ export type EgressProxyMode = "standard" | "proxy_pool" | "ipv6_sticky";
 
 export const EGRESS_PROXY_MODES = ["standard", "proxy_pool", "ipv6_sticky"] as const;
 
+export type EgressProviderScope = "grok_build" | "grok_web" | "grok_console" | "grok_web_asset" | "grok_console_asset";
+
+const PROVIDER_EGRESS_SCOPES: Record<"grok_build" | "grok_web" | "grok_console", readonly EgressProviderScope[]> = {
+  grok_build: ["grok_build"],
+  grok_web: ["grok_web", "grok_web_asset"],
+  grok_console: ["grok_console", "grok_console_asset"],
+};
+
 const STICKY_SUFFIX = "-sticky";
 const RANDOM_SUFFIX = "-random";
 const STICKY_KEY_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
@@ -97,4 +105,36 @@ export function validIPv6StickyProxyURL(value: string): boolean {
 
 export function shortStickyUuid(uuid: string): string {
   return uuid.trim().slice(0, 8);
+}
+
+export function egressScopesForProvider(provider: string): readonly EgressProviderScope[] {
+  switch (provider) {
+    case "grok_build":
+      return PROVIDER_EGRESS_SCOPES.grok_build;
+    case "grok_web":
+      return PROVIDER_EGRESS_SCOPES.grok_web;
+    case "grok_console":
+      return PROVIDER_EGRESS_SCOPES.grok_console;
+    default:
+      return [];
+  }
+}
+
+export function hasEnabledIPv6StickyForProvider(
+  nodes: readonly {
+    enabled: boolean;
+    scope: string;
+    proxyMode?: EgressProxyMode;
+    proxyPool?: boolean;
+  }[] | undefined,
+  provider: string,
+): boolean {
+  if (!nodes || nodes.length === 0) return false;
+  const scopes = egressScopesForProvider(provider);
+  if (scopes.length === 0) return false;
+  return nodes.some((node) =>
+    node.enabled
+    && resolveEgressProxyMode(node) === "ipv6_sticky"
+    && scopes.some((scope) => scope === node.scope),
+  );
 }

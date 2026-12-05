@@ -1,6 +1,10 @@
 package egress
 
-import "time"
+import (
+	"time"
+
+	"github.com/chenyme/grok2api/backend/internal/domain/account"
+)
 
 type Mode string
 
@@ -329,5 +333,33 @@ func SupportsScope(nodeScope, requestScope Scope) bool {
 		return nodeScope == ScopeConsole || nodeScope == ScopeWeb
 	default:
 		return false
+	}
+}
+
+// ProviderForScope returns the account provider pool that owns an egress scope.
+func ProviderForScope(scope Scope) (account.Provider, bool) {
+	switch scope {
+	case ScopeBuild:
+		return account.ProviderBuild, true
+	case ScopeWeb, ScopeWebAsset:
+		return account.ProviderWeb, true
+	case ScopeConsole, ScopeConsoleAsset:
+		return account.ProviderConsole, true
+	default:
+		return "", false
+	}
+}
+
+// ScopesForProvider returns the egress scopes owned by an account provider pool.
+func ScopesForProvider(provider account.Provider) []Scope {
+	switch provider {
+	case account.ProviderBuild:
+		return []Scope{ScopeBuild}
+	case account.ProviderWeb:
+		return []Scope{ScopeWeb, ScopeWebAsset}
+	case account.ProviderConsole:
+		return []Scope{ScopeConsole, ScopeConsoleAsset}
+	default:
+		return nil
 	}
 }

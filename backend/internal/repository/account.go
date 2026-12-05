@@ -92,6 +92,8 @@ type RoutingLayerRepository interface {
 // StickyProxyUUIDRepository manages per-account IPv6 sticky proxy UUID bindings.
 type StickyProxyUUIDRepository interface {
 	EnsureAllStickyProxyUUIDs(ctx context.Context) (int64, error)
+	EnsureProvidersStickyProxyUUIDs(ctx context.Context, providers ...account.Provider) (int64, error)
+	ClearProvidersStickyProxyUUIDs(ctx context.Context, providers ...account.Provider) (int64, error)
 	EnsureAccountStickyProxyUUID(ctx context.Context, accountID uint64) (string, error)
 	RotateAccountStickyProxyUUID(ctx context.Context, accountID uint64) (string, account.Credential, error)
 	RotateAccountsStickyProxyUUID(ctx context.Context, provider account.Provider, ids []uint64) ([]string, int64, error)

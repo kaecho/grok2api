@@ -1,6 +1,11 @@
 package egress
 
-import "testing"
+import (
+	"slices"
+	"testing"
+
+	"github.com/chenyme/grok2api/backend/internal/domain/account"
+)
 
 func TestSupportsScopePreservesPrimaryAndResourceCompatibility(t *testing.T) {
 	tests := []struct {
@@ -22,5 +27,43 @@ func TestSupportsScopePreservesPrimaryAndResourceCompatibility(t *testing.T) {
 				t.Fatalf("SupportsScope(%q, %q) = %v, want %v", test.nodeScope, test.request, got, test.want)
 			}
 		})
+	}
+}
+
+func TestProviderScopeMapping(t *testing.T) {
+	scopeCases := []struct {
+		scope        Scope
+		wantProvider account.Provider
+		wantOK       bool
+	}{
+		{scope: ScopeBuild, wantProvider: account.ProviderBuild, wantOK: true},
+		{scope: ScopeWeb, wantProvider: account.ProviderWeb, wantOK: true},
+		{scope: ScopeWebAsset, wantProvider: account.ProviderWeb, wantOK: true},
+		{scope: ScopeConsole, wantProvider: account.ProviderConsole, wantOK: true},
+		{scope: ScopeConsoleAsset, wantProvider: account.ProviderConsole, wantOK: true},
+		{scope: Scope(""), wantProvider: "", wantOK: false},
+		{scope: Scope("unknown"), wantProvider: "", wantOK: false},
+	}
+	for _, tc := range scopeCases {
+		got, ok := ProviderForScope(tc.scope)
+		if got != tc.wantProvider || ok != tc.wantOK {
+			t.Fatalf("ProviderForScope(%q) = (%q, %v), want (%q, %v)", tc.scope, got, ok, tc.wantProvider, tc.wantOK)
+		}
+	}
+
+	providerCases := []struct {
+		provider   account.Provider
+		wantScopes []Scope
+	}{
+		{provider: account.ProviderBuild, wantScopes: []Scope{ScopeBuild}},
+		{provider: account.ProviderWeb, wantScopes: []Scope{ScopeWeb, ScopeWebAsset}},
+		{provider: account.ProviderConsole, wantScopes: []Scope{ScopeConsole, ScopeConsoleAsset}},
+		{provider: account.Provider("unknown"), wantScopes: nil},
+	}
+	for _, tc := range providerCases {
+		got := ScopesForProvider(tc.provider)
+		if !slices.Equal(got, tc.wantScopes) {
+			t.Fatalf("ScopesForProvider(%q) = %v, want %v", tc.provider, got, tc.wantScopes)
+		}
 	}
 }

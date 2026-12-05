@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/chenyme/grok2api/backend/internal/domain/account"
 	"github.com/chenyme/grok2api/backend/internal/domain/egress"
 	"github.com/chenyme/grok2api/backend/internal/repository"
 	"gorm.io/gorm"
@@ -858,6 +859,99 @@ func hasEnabledIPv6StickyNode(db *gorm.DB) (bool, error) {
 		return false, err
 	}
 	return count > 0, nil
+}
+
+// HasEnabledIPv6StickyNodeForProvider reports whether at least one enabled
+// egress node in the scopes owned by provider is configured in ipv6_sticky mode.
+func (r *EgressRepository) HasEnabledIPv6StickyNodeForProvider(ctx context.Context, provider account.Provider) (bool, error) {
+	return hasEnabledIPv6StickyNodeForProvider(r.db.db.WithContext(ctx), provider)
+}
+
+func hasEnabledIPv6StickyNodeForProvider(db *gorm.DB, provider account.Provider) (bool, error) {
+	scopes := egress.ScopesForProvider(provider)
+	if len(scopes) == 0 {
+		return false, nil
+	}
+	scopeNames := make([]string, len(scopes))
+	for index, scope := range scopes {
+		scopeNames[index] = string(scope)
+	}
+	var count int64
+	if err := db.Model(&egressNodeModel{}).
+		Where("scope IN ? AND proxy_mode = ? AND enabled = ?", scopeNames, string(egress.ProxyModeIPv6Sticky), true).
+		Limit(1).Count(&count).Error; err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+// ListIPv6StickyNodeScopes returns the distinct scopes that have at least one
+// enabled ipv6_sticky node and the distinct scopes that have any (enabled or
+// disabled) ipv6_sticky node.
+func (r *EgressRepository) ListIPv6StickyNodeScopes(ctx context.Context) ([]egress.Scope, []egress.Scope, error) {
+	var rows []struct {
+		Scope   string
+		Enabled bool
+	}
+	if err := r.db.db.WithContext(ctx).
+		Model(&egressNodeModel{}).
+		Select("scope", "enabled").
+		Where("proxy_mode = ?", string(egress.ProxyModeIPv6Sticky)).
+		Group("scope, enabled").
+		Scan(&rows).Error; err != nil {
+		return nil, nil, mapError(err)
+	}
+	enabledSeen := make(map[egress.Scope]struct{}, len(rows))
+	allSeen := make(map[egress.Scope]struct{}, len(rows))
+	enabledScopes := make([]egress.Scope, 0, len(rows))
+	allScopes := make([]egress.Scope, 0, len(rows))
+	for _, row := range rows {
+		scope := egress.Scope(row.Scope)
+		if _, exists := allSeen[scope]; !exists {
+			allSeen[scope] = struct{}{}
+			allScopes = append(allScopes, scope)
+		}
+		if row.Enabled {
+			if _, exists := enabledSeen[scope]; !exists {
+				enabledSeen[scope] = struct{}{}
+				enabledScopes = append(enabledScopes, scope)
+			}
+		}
+	}
+	return enabledScopes, allScopes, nil
+}
+
+// ListIPv6StickyNodeScopesByIDs returns the distinct scopes among the supplied
+// node IDs that are configured in ipv6_sticky mode. When enabledOnly is true,
+// only enabled nodes are included.
+func (r *EgressRepository) ListIPv6StickyNodeScopesByIDs(ctx context.Context, ids []uint64, enabledOnly bool) ([]egress.Scope, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	seen := make(map[egress.Scope]struct{}, 5)
+	result := make([]egress.Scope, 0, 5)
+	for start := 0; start < len(ids); start += 500 {
+		end := min(start+500, len(ids))
+		query := r.db.db.WithContext(ctx).
+			Model(&egressNodeModel{}).
+			Where("id IN ? AND proxy_mode = ?", ids[start:end], string(egress.ProxyModeIPv6Sticky))
+		if enabledOnly {
+			query = query.Where("enabled = ?", true)
+		}
+		var raw []string
+		if err := query.Distinct("scope").Pluck("scope", &raw).Error; err != nil {
+			return nil, mapError(err)
+		}
+		for _, item := range raw {
+			scope := egress.Scope(item)
+			if _, exists := seen[scope]; exists {
+				continue
+			}
+			seen[scope] = struct{}{}
+			result = append(result, scope)
+		}
+	}
+	return result, nil
 }
 
 func toEgressDomain(row egressNodeModel) egress.Node {

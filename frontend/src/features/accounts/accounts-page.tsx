@@ -94,6 +94,7 @@ import { AccountQuota, ConsoleQuota, WebQuota } from "@/features/accounts/accoun
 import { AccountNameCell } from "@/features/accounts/account-name-cell";
 import { WebAccountScriptsDialog } from "@/features/accounts/web-account-scripts";
 import { WebAccountSettingsDialogs, WebAccountSettingsMenu, type WebAccountConfirmationTarget } from "@/features/accounts/web-account-settings";
+import { hasEnabledIPv6StickyForProvider } from "@/features/settings/egress-proxy-mode";
 import { assignEgressAccounts, listAllEgressNodes, listEgressNodes, listEgressSources, unassignEgressAccounts, type EgressScope } from "@/features/settings/settings-api";
 
 function isAbortError(error: unknown): boolean {
@@ -252,11 +253,11 @@ export function AccountsPage() {
     queryKey: ["accounts", "summary"],
     queryFn: getAccountSummary,
   });
-  // The binding dialog still needs every compatible node, but only while open.
+  // Enabled egress nodes are needed both to gate per-provider IPv6 sticky UUID
+  // UI and to populate the account-binding dialog.
   const egressNodesQuery = useQuery({
-    queryKey: ["egress-nodes", "account-binding"],
-    queryFn: () => listAllEgressNodes(),
-    enabled: egressConfigurationOpen && egressConfigurationTask === "bind",
+    queryKey: ["egress-nodes", "account-binding", "enabled"],
+    queryFn: () => listAllEgressNodes({ enabled: "enabled" }),
     staleTime: 60_000,
   });
   // Filter choices are loaded only when the third-level menu opens. Nodes and
@@ -1043,6 +1044,9 @@ export function AccountsPage() {
     setAssociationFilter("");
     setQuickImportOpen(false);
     setQuickImportTokens("");
+    setEgressConfigurationOpen(false);
+    setEgressConfigurationTask("bind");
+    setEgressNodeID("");
     // Cleanup dialog state is provider-scoped: linked targets from another pool
     // would be rejected by the API (self-target 400) once the dialog reopens.
     setCleanupOpen(false);
@@ -1228,6 +1232,10 @@ export function AccountsPage() {
   const providerAccountTotal = provider === "grok_build" ? buildSummary.total : provider === "grok_web" ? webSummary.total : consoleSummary.total;
   const hasProviderAccounts = providerAccountTotal > 0 || (result?.total ?? 0) > 0;
   const bindableEgressNodes = (egressNodesQuery.data?.items ?? []).filter((node) => node.enabled && node.proxyConfigured && scopeSupportsAccountProvider(node.scope, provider));
+  const providerHasIPv6Sticky = hasEnabledIPv6StickyForProvider(egressNodesQuery.data?.items, provider);
+  const activeEgressConfigurationTask: EgressConfigurationTask = !providerHasIPv6Sticky && egressConfigurationTask === "rotateUuid"
+    ? "bind"
+    : egressConfigurationTask;
   const egressFilterSearchTerm = egressFilterOptionsSearch.trim().toLocaleLowerCase();
   const consoleWebNodePages = provider === "grok_console" ? (egressFilterConsoleWebNodesQuery.data?.pages ?? []) : [];
   const scopedEgressNodes = [...(egressFilterNodesQuery.data?.pages ?? []), ...consoleWebNodePages]
@@ -1520,7 +1528,7 @@ export function AccountsPage() {
                 renderRow={(account) => (
 	                  <TableRow className="group h-14 [&>td]:py-1.5" key={account.id} data-state={selected.has(account.id) ? "selected" : undefined}>
                     <TableCell className="px-2"><Checkbox checked={selected.has(account.id)} onCheckedChange={(checked) => toggleAccount(account.id, checked === true)} aria-label={t("common.selectItem", { name: account.name })} /></TableCell>
-	                    <TableCell className="min-w-0"><AccountNameCell account={account} /></TableCell>
+	                    <TableCell className="min-w-0"><AccountNameCell account={account} showStickyUuid={providerHasIPv6Sticky} /></TableCell>
                     <TableCell className="text-center whitespace-nowrap">{provider === "grok_web" ? <WebAccountType tier={account.webTier} /> : provider === "grok_console" ? <AccountTypeText label={t("accountType.console")} variant="free" /> : <AccountType quota={account.quota} />}</TableCell>
                     <TableCell className="text-center whitespace-nowrap"><AccountStatus account={account} /></TableCell>
                     <TableCell className={provider === "grok_build" ? undefined : "px-6"}>{provider === "grok_web" ? <WebQuota windows={account.quotaWindows ?? []} locale={i18n.language} tier={account.webTier} /> : provider === "grok_console" ? <ConsoleQuota windows={account.quotaWindows ?? []} locale={i18n.language} /> : <AccountQuota quota={account.quota} billing={account.billing} locale={i18n.language} />}</TableCell>
@@ -1552,7 +1560,7 @@ export function AccountsPage() {
                               <TimerOff />{t("accounts.clearCooldown")}
                             </DropdownMenuItem>
                           ) : null}
-                          {account.stickyProxyUuid ? (
+                          {providerHasIPv6Sticky && account.stickyProxyUuid ? (
                             <>
                               <DropdownMenuItem onClick={() => {
                                 void copyToClipboard(account.stickyProxyUuid ?? "").then((ok) => {
@@ -1929,7 +1937,7 @@ export function AccountsPage() {
                 {form.formState.errors.cloudflareCookies ? <p className="text-xs text-destructive">{form.formState.errors.cloudflareCookies.message}</p> : null}
               </div>
             ) : null}
-            {editing ? (
+            {editing && hasEnabledIPv6StickyForProvider(egressNodesQuery.data?.items, editing.provider) ? (
               <div className="space-y-1.5 rounded-md bg-muted/50 p-3">
                 <div className="flex items-center justify-between gap-2">
                   <Label className="text-xs font-medium">{t("accounts.stickyUuid")}</Label>
@@ -2159,14 +2167,22 @@ export function AccountsPage() {
             <DialogDescription>{t("accounts.egressConfigurationDescription")}</DialogDescription>
           </DialogHeader>
           <div className="space-y-3">
-            <Tabs value={egressConfigurationTask} onValueChange={(value) => setEgressConfigurationTask(value as EgressConfigurationTask)}>
-              <TabsList className="grid h-10 w-full grid-cols-3 p-1">
+            <Tabs
+              value={activeEgressConfigurationTask}
+              onValueChange={(value) => {
+                const next = value as EgressConfigurationTask;
+                setEgressConfigurationTask(!providerHasIPv6Sticky && next === "rotateUuid" ? "bind" : next);
+              }}
+            >
+              <TabsList className={cn("grid h-10 w-full p-1", providerHasIPv6Sticky ? "grid-cols-3" : "grid-cols-2")}>
                 <TabsTrigger value="bind" className="h-8 font-normal" disabled={bindEgressMutation.isPending || unbindEgressMutation.isPending || batchRotateStickyUuidMutation.isPending}>{t("accounts.bindEgress")}</TabsTrigger>
                 <TabsTrigger value="unbind" className="h-8 font-normal" disabled={bindEgressMutation.isPending || unbindEgressMutation.isPending || batchRotateStickyUuidMutation.isPending}>{t("accounts.unbindEgress")}</TabsTrigger>
-                <TabsTrigger value="rotateUuid" className="h-8 font-normal" disabled={bindEgressMutation.isPending || unbindEgressMutation.isPending || batchRotateStickyUuidMutation.isPending}>{t("accounts.batchRotateStickyUuid")}</TabsTrigger>
+                {providerHasIPv6Sticky ? (
+                  <TabsTrigger value="rotateUuid" className="h-8 font-normal" disabled={bindEgressMutation.isPending || unbindEgressMutation.isPending || batchRotateStickyUuidMutation.isPending}>{t("accounts.batchRotateStickyUuid")}</TabsTrigger>
+                ) : null}
               </TabsList>
             </Tabs>
-            {egressConfigurationTask === "bind" ? (
+            {activeEgressConfigurationTask === "bind" ? (
               <div className="min-h-20">
                 {egressNodesQuery.isPending ? <div className="flex min-h-20 items-center justify-center"><Spinner /></div> : null}
                 {egressNodesQuery.isError ? <p className="text-sm text-destructive">{egressNodesQuery.error.message}</p> : null}
@@ -2188,7 +2204,7 @@ export function AccountsPage() {
                   ) : <p className="text-xs leading-5 text-muted-foreground">{t("accounts.bindEgressNoNodes")}</p>
                 ) : null}
               </div>
-            ) : egressConfigurationTask === "unbind" ? (
+            ) : activeEgressConfigurationTask === "unbind" ? (
               <p className="min-h-20 text-xs leading-5 text-muted-foreground">{t("accounts.unbindEgressDescription")}</p>
             ) : (
               <p className="min-h-20 text-xs leading-5 text-muted-foreground">{t("accounts.batchRotateStickyUuidDescription")}</p>
@@ -2199,11 +2215,11 @@ export function AccountsPage() {
             <Button
               type="button"
               size="sm"
-              disabled={bindEgressMutation.isPending || unbindEgressMutation.isPending || batchRotateStickyUuidMutation.isPending || (egressConfigurationTask === "bind" && (!egressNodeID || egressNodesQuery.isPending || egressNodesQuery.isError))}
+              disabled={bindEgressMutation.isPending || unbindEgressMutation.isPending || batchRotateStickyUuidMutation.isPending || (activeEgressConfigurationTask === "bind" && (!egressNodeID || egressNodesQuery.isPending || egressNodesQuery.isError))}
               onClick={() => {
-                if (egressConfigurationTask === "bind") bindEgressMutation.mutate();
-                else if (egressConfigurationTask === "unbind") unbindEgressMutation.mutate();
-                else batchRotateStickyUuidMutation.mutate();
+                if (activeEgressConfigurationTask === "bind") bindEgressMutation.mutate();
+                else if (activeEgressConfigurationTask === "unbind") unbindEgressMutation.mutate();
+                else if (providerHasIPv6Sticky) batchRotateStickyUuidMutation.mutate();
               }}
             >
               {bindEgressMutation.isPending || unbindEgressMutation.isPending || batchRotateStickyUuidMutation.isPending ? <Spinner /> : null}
