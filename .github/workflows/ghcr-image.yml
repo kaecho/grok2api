@@ -10,10 +10,19 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Build and push multi-arch GHCR image (false = dry-run check only)"
+        type: boolean
+        default: false
+      create_release:
+        description: "Create annotated tag (if missing) and create/update GitHub Release (requires publish=true on main or v*.*.* tag)"
+        type: boolean
+        default: false
 
 concurrency:
   group: ghcr-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -22,9 +31,243 @@ jobs:
   verify:
     name: Verify
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      image_name: ${{ steps.plan.outputs.image_name }}
+      should_publish: ${{ steps.plan.outputs.should_publish }}
+      tag_branch: ${{ steps.plan.outputs.tag_branch }}
+      tag_version: ${{ steps.plan.outputs.tag_version }}
+      tag_latest: ${{ steps.plan.outputs.tag_latest }}
+      version_tag: ${{ steps.plan.outputs.version_tag }}
+      oci_version: ${{ steps.plan.outputs.oci_version }}
+      should_release: ${{ steps.plan.outputs.should_release }}
+      create_tag: ${{ steps.plan.outputs.create_tag }}
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+      is_prerelease: ${{ steps.plan.outputs.is_prerelease }}
+      scenario: ${{ steps.plan.outputs.scenario }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Resolve version and release plan
+        id: plan
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          DISPATCH_PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish == true }}
+          DISPATCH_CREATE_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.create_release == true }}
+        run: |
+          set -euo pipefail
+
+          SEMVER_REGEX='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+          PRERELEASE_REGEX='^v[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.-]+$'
+
+          image_name="ghcr.io/$(printf '%s' "$REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+
+          if [ ! -f VERSION ]; then
+            echo "::error::VERSION file is missing at repository root."
+            exit 1
+          fi
+
+          raw_version="$(cat VERSION)"
+          raw_version="${raw_version%$'\r'}"
+          if [[ "$raw_version" == *$'\n'* ]]; then
+            echo "::error::VERSION file must contain a single line."
+            exit 1
+          fi
+
+          file_version="$(printf '%s' "$raw_version" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          if [[ ! "$file_version" =~ $SEMVER_REGEX ]]; then
+            echo "::error::Invalid VERSION '${file_version}'. Must match ${SEMVER_REGEX}."
+            exit 1
+          fi
+
+          remote_tag_exists() {
+            local tag="$1"
+            local rc=0
+            git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1 || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              return 0
+            elif [ "$rc" -eq 2 ]; then
+              return 1
+            else
+              echo "::error::Failed to query remote tag '${tag}' from origin (git ls-remote exit code ${rc})."
+              exit "$rc"
+            fi
+          }
+
+          should_publish="false"
+          tag_branch="false"
+          tag_version="false"
+          tag_latest="false"
+          version_tag="$file_version"
+          should_release="false"
+          create_tag="false"
+          release_tag=""
+          scenario="unknown"
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            scenario="pull-request"
+
+          elif [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
+            if [[ ! "$REF_NAME" =~ $SEMVER_REGEX ]]; then
+              echo "::error::Pushed tag '${REF_NAME}' does not match semver format ${SEMVER_REGEX}."
+              exit 1
+            fi
+            if [ "$file_version" != "$REF_NAME" ]; then
+              echo "::warning::VERSION file (${file_version}) differs from pushed tag (${REF_NAME}); releasing tag ${REF_NAME}."
+            fi
+            scenario="tag-push"
+            version_tag="$REF_NAME"
+            should_publish="true"
+            tag_branch="false"
+            tag_version="true"
+            if [[ "$version_tag" =~ $PRERELEASE_REGEX ]]; then
+              tag_latest="false"
+            else
+              tag_latest="true"
+            fi
+            should_release="true"
+            create_tag="false"
+            release_tag="$version_tag"
+
+          elif [ "$EVENT_NAME" = "push" ] && [ "$REF" = "refs/heads/main" ]; then
+            should_publish="true"
+            tag_branch="true"
+            version_tag="$file_version"
+            if [[ "$version_tag" =~ $PRERELEASE_REGEX ]]; then
+              tag_latest="false"
+            else
+              tag_latest="true"
+            fi
+
+            if remote_tag_exists "$version_tag"; then
+              scenario="main-existing-version"
+              tag_version="false"
+              should_release="false"
+              create_tag="false"
+            else
+              scenario="main-new-version"
+              tag_version="true"
+              should_release="true"
+              create_tag="true"
+              release_tag="$version_tag"
+            fi
+
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$DISPATCH_PUBLISH" != "true" ]; then
+              if [ "$DISPATCH_CREATE_RELEASE" = "true" ]; then
+                echo "::error::Input 'create_release=true' requires 'publish=true'."
+                exit 1
+              fi
+              scenario="dispatch-dry-run"
+              should_publish="false"
+            else
+              should_publish="true"
+              if [ "$REF_TYPE" = "tag" ]; then
+                if [[ ! "$REF_NAME" =~ $SEMVER_REGEX ]]; then
+                  echo "::error::Dispatched tag '${REF_NAME}' does not match semver format ${SEMVER_REGEX}."
+                  exit 1
+                fi
+                scenario="dispatch-publish-tag"
+                version_tag="$REF_NAME"
+                tag_branch="false"
+                tag_version="true"
+                if [[ "$version_tag" =~ $PRERELEASE_REGEX ]]; then
+                  tag_latest="false"
+                else
+                  tag_latest="true"
+                fi
+                if [ "$DISPATCH_CREATE_RELEASE" = "true" ]; then
+                  should_release="true"
+                  create_tag="false"
+                  release_tag="$version_tag"
+                fi
+              elif [ "$REF" = "refs/heads/main" ]; then
+                scenario="dispatch-publish-main"
+                version_tag="$file_version"
+                tag_branch="true"
+                tag_version="true"
+                if [[ "$version_tag" =~ $PRERELEASE_REGEX ]]; then
+                  tag_latest="false"
+                else
+                  tag_latest="true"
+                fi
+                if [ "$DISPATCH_CREATE_RELEASE" = "true" ]; then
+                  should_release="true"
+                  release_tag="$version_tag"
+                  if remote_tag_exists "$version_tag"; then
+                    create_tag="false"
+                  else
+                    create_tag="true"
+                  fi
+                fi
+              else
+                if [ "$DISPATCH_CREATE_RELEASE" = "true" ]; then
+                  echo "::error::Input 'create_release=true' is only supported on 'main' or a valid v*.*.* tag (current ref: ${REF})."
+                  exit 1
+                fi
+                scenario="dispatch-publish-branch"
+                tag_branch="true"
+                tag_version="false"
+                tag_latest="false"
+              fi
+            fi
+
+          else
+            echo "::warning::Unhandled trigger context (event=${EVENT_NAME}, ref=${REF}); defaulting to dry-run check."
+            scenario="other-dry-run"
+          fi
+
+          if [[ "$version_tag" =~ $PRERELEASE_REGEX ]]; then
+            is_prerelease="true"
+          else
+            is_prerelease="false"
+          fi
+
+          if [ "$tag_version" = "true" ]; then
+            oci_version="$version_tag"
+          elif [ "$REF" = "refs/heads/main" ]; then
+            oci_version="main"
+          else
+            oci_version="dev-${COMMIT_SHA:0:7}"
+          fi
+
+          {
+            printf 'image_name=%s\n' "$image_name"
+            printf 'should_publish=%s\n' "$should_publish"
+            printf 'tag_branch=%s\n' "$tag_branch"
+            printf 'tag_version=%s\n' "$tag_version"
+            printf 'tag_latest=%s\n' "$tag_latest"
+            printf 'version_tag=%s\n' "$version_tag"
+            printf 'oci_version=%s\n' "$oci_version"
+            printf 'should_release=%s\n' "$should_release"
+            printf 'create_tag=%s\n' "$create_tag"
+            printf 'release_tag=%s\n' "$release_tag"
+            printf 'is_prerelease=%s\n' "$is_prerelease"
+            printf 'scenario=%s\n' "$scenario"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Release Plan"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            printf '| Scenario | `%s` |\n' "$scenario"
+            printf '| Image | `%s` |\n' "$image_name"
+            printf '| Version | `%s` |\n' "$version_tag"
+            printf '| Prerelease | `%s` |\n' "$is_prerelease"
+            printf '| Publish GHCR | `%s` |\n' "$should_publish"
+            printf '| Tags (branch / version / latest) | `%s` / `%s` / `%s` |\n' "$tag_branch" "$tag_version" "$tag_latest"
+            printf '| Create Git Tag | `%s` |\n' "$create_tag"
+            printf '| Publish GitHub Release | `%s` (`%s`) |\n' "$should_release" "${release_tag:-none}"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -71,8 +314,10 @@ jobs:
 
   check_ghcr_image:
     name: Build image (${{ matrix.arch }})
-    if: github.event_name != 'push'
+    if: needs.verify.outputs.should_publish != 'true'
     needs: verify
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -105,7 +350,7 @@ jobs:
 
   build_ghcr_image:
     name: Publish image (${{ matrix.arch }})
-    if: github.event_name == 'push'
+    if: needs.verify.outputs.should_publish == 'true'
     needs: verify
     permissions:
       contents: read
@@ -129,22 +374,19 @@ jobs:
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Normalize image name
-        id: image
-        shell: bash
-        run: |
-          image_name=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
-          echo "name=ghcr.io/$image_name" >> "$GITHUB_OUTPUT"
-
       - name: Docker metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ steps.image.outputs.name }}
+          images: ${{ needs.verify.outputs.image_name }}
+          flavor: |
+            latest=false
           tags: |
-            type=ref,event=branch,suffix=-${{ matrix.arch }}
-            type=ref,event=tag,suffix=-${{ matrix.arch }}
-            type=raw,value=latest-${{ matrix.arch }},enable=${{ github.ref == 'refs/heads/main' }}
+            type=ref,event=branch,enable=${{ needs.verify.outputs.tag_branch == 'true' }},suffix=-${{ matrix.arch }}
+            type=raw,value=${{ needs.verify.outputs.version_tag }}-${{ matrix.arch }},enable=${{ needs.verify.outputs.tag_version == 'true' }}
+            type=raw,value=latest-${{ matrix.arch }},enable=${{ needs.verify.outputs.tag_latest == 'true' }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.verify.outputs.oci_version }}
 
       - name: Login to GHCR
         uses: docker/login-action@v4
@@ -169,8 +411,9 @@ jobs:
 
   merge:
     name: Merge image
-    if: github.event_name == 'push'
+    if: needs.verify.outputs.should_publish == 'true'
     needs:
+      - verify
       - build_ghcr_image
     runs-on: ubuntu-latest
     permissions:
@@ -181,22 +424,17 @@ jobs:
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Normalize image name
-        id: image
-        shell: bash
-        run: |
-          image_name=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
-          echo "name=ghcr.io/$image_name" >> "$GITHUB_OUTPUT"
-
       - name: Docker metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ steps.image.outputs.name }}
+          images: ${{ needs.verify.outputs.image_name }}
+          flavor: |
+            latest=false
           tags: |
-            type=ref,event=branch
-            type=ref,event=tag
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=ref,event=branch,enable=${{ needs.verify.outputs.tag_branch == 'true' }}
+            type=raw,value=${{ needs.verify.outputs.version_tag }},enable=${{ needs.verify.outputs.tag_version == 'true' }}
+            type=raw,value=latest,enable=${{ needs.verify.outputs.tag_latest == 'true' }}
 
       - name: Login to GHCR
         uses: docker/login-action@v4
@@ -205,15 +443,120 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Create manifest list
+      - name: Create and inspect manifest lists
         shell: bash
         run: |
-          jq -cr '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON" | while read -r tag; do
+          set -euo pipefail
+
+          mapfile -t tags < <(jq -cr '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          if [ "${#tags[@]}" -eq 0 ]; then
+            echo "::error::No Docker tags generated for multi-arch manifest merge."
+            exit 1
+          fi
+
+          for tag in "${tags[@]}"; do
             docker buildx imagetools create \
               -t "$tag" \
               "${tag}-amd64" \
               "${tag}-arm64"
           done
 
-      - name: Inspect image
-        run: docker buildx imagetools inspect "${{ steps.image.outputs.name }}:${{ steps.meta.outputs.version }}"
+          for tag in "${tags[@]}"; do
+            docker buildx imagetools inspect "$tag"
+          done
+
+  release:
+    name: Create tag and release
+    if: needs.verify.outputs.should_release == 'true'
+    needs:
+      - verify
+      - merge
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Create and push annotated tag
+        if: needs.verify.outputs.create_tag == 'true'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.verify.outputs.release_tag }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          rc=0
+          git ls-remote --exit-code --tags origin "refs/tags/${RELEASE_TAG}" >/dev/null 2>&1 || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "::notice::Tag ${RELEASE_TAG} already exists on origin; skipping tag creation."
+            exit 0
+          elif [ "$rc" -ne 2 ]; then
+            echo "::error::Failed to query remote tag '${RELEASE_TAG}' from origin (exit code ${rc})."
+            exit "$rc"
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$RELEASE_TAG" "$TARGET_SHA" -m "Release ${RELEASE_TAG}"
+
+          if ! git push origin "refs/tags/${RELEASE_TAG}"; then
+            verify_rc=0
+            git ls-remote --exit-code --tags origin "refs/tags/${RELEASE_TAG}" >/dev/null 2>&1 || verify_rc=$?
+            if [ "$verify_rc" -eq 0 ]; then
+              echo "::notice::Tag ${RELEASE_TAG} appeared on origin concurrently; continuing."
+            else
+              echo "::error::Failed to push annotated tag ${RELEASE_TAG} to origin."
+              exit 1
+            fi
+          fi
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.verify.outputs.release_tag }}
+          IS_PRERELEASE: ${{ needs.verify.outputs.is_prerelease }}
+          IMAGE_NAME: ${{ needs.verify.outputs.image_name }}
+        run: |
+          set -euo pipefail
+
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            latest_flag="--latest=false"
+            prerelease_flag="--prerelease=true"
+          else
+            latest_flag="--latest=true"
+            prerelease_flag="--prerelease=false"
+          fi
+
+          release_notes="$(printf '### Container Image\n\n```bash\ndocker pull %s:%s\n```\n' "$IMAGE_NAME" "$RELEASE_TAG")"
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "GitHub Release ${RELEASE_TAG} already exists; updating release flags."
+            gh release edit "$RELEASE_TAG" \
+              --draft=false \
+              "$prerelease_flag" \
+              "$latest_flag"
+          else
+            if ! gh release create "$RELEASE_TAG" \
+              --verify-tag \
+              --title "$RELEASE_TAG" \
+              --notes "$release_notes" \
+              --generate-notes \
+              "$prerelease_flag" \
+              "$latest_flag"; then
+              if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+                echo "::notice::GitHub Release ${RELEASE_TAG} was created concurrently; updating release flags."
+                gh release edit "$RELEASE_TAG" \
+                  --draft=false \
+                  "$prerelease_flag" \
+                  "$latest_flag"
+              else
+                echo "::error::Failed to create GitHub Release ${RELEASE_TAG}."
+                exit 1
+              fi
+            fi
+          fi

@@ -74,6 +74,7 @@ export const settingsSchema = z.object({
     tokenAuth: z.string().trim().min(1),
     tokenAuthConfigured: z.boolean(),
     userAgent: z.string().trim().min(1),
+    autoSyncClientVersion: z.boolean(),
     responseHeaderTimeout: buildResponseHeaderDuration,
     streamIdleTimeout: buildStreamIdleDuration,
   }),
@@ -191,7 +192,12 @@ export type SettingsForm = z.infer<typeof settingsSchema>;
 export function toSettingsForm(config: SettingsConfigDTO): SettingsForm {
   return {
     server: config.server,
-    providerBuild: { ...config.providerBuild, responseHeaderTimeout: parseDuration(config.providerBuild.responseHeaderTimeout), streamIdleTimeout: parseDuration(config.providerBuild.streamIdleTimeout) },
+    providerBuild: {
+      ...config.providerBuild,
+      autoSyncClientVersion: config.providerBuild.autoSyncClientVersion ?? true,
+      responseHeaderTimeout: parseDuration(config.providerBuild.responseHeaderTimeout),
+      streamIdleTimeout: parseDuration(config.providerBuild.streamIdleTimeout),
+    },
     providerWeb: {
       ...config.providerWeb,
       statsigManualValue: "",
@@ -527,6 +533,7 @@ export function validSubscriptionProxyURL(value: string): boolean {
 }
 
 export { normalizeIPv6StickyBaseUsername, validIPv6StickyProxyURL } from "@/features/settings/egress-proxy-mode";
+export { resolveUpstreamTargetUserAgent, syncProviderBuildUserAgent } from "@/features/settings/provider-build-version";
 
 function internalSignerHostname(value: string): boolean {
   const host = value.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");

@@ -739,3 +739,46 @@ func TestEffectivePublicAPIBaseURLPriority(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildAutoSyncClientVersionDefaultsTrueAndRespectsYAMLFalse(t *testing.T) {
+	if !defaultConfig().Provider.Build.AutoSyncClientVersion {
+		t.Fatal("defaultConfig().Provider.Build.AutoSyncClientVersion must default to true")
+	}
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(`secrets:
+  jwtSecret: "12345678901234567890123456789012"
+  credentialEncryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+bootstrapAdmin:
+  password: "password123"
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Provider.Build.AutoSyncClientVersion {
+		t.Fatal("autoSyncClientVersion should default to true when omitted from YAML")
+	}
+
+	disabledPath := filepath.Join(t.TempDir(), "disabled.yaml")
+	if err := os.WriteFile(disabledPath, []byte(`secrets:
+  jwtSecret: "12345678901234567890123456789012"
+  credentialEncryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+bootstrapAdmin:
+  password: "password123"
+provider:
+  build:
+    autoSyncClientVersion: false
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	disabledCfg, err := Load(disabledPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if disabledCfg.Provider.Build.AutoSyncClientVersion {
+		t.Fatal("explicit YAML autoSyncClientVersion: false was ignored")
+	}
+}

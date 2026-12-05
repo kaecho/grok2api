@@ -98,12 +98,15 @@ type BatchConfig struct {
 
 // ProviderBuildConfig 定义 Grok Build CLI 上游协议标识。
 type ProviderBuildConfig struct {
-	BaseURL               string
-	FallbackBaseURL       string
-	ClientVersion         string
-	ClientIdentifier      string
-	TokenAuth             string
-	UserAgent             string
+	BaseURL          string
+	FallbackBaseURL  string
+	ClientVersion    string
+	ClientIdentifier string
+	TokenAuth        string
+	UserAgent        string
+	// AutoSyncClientVersion is optional so legacy persisted payloads lacking
+	// the field fall back to the default (true) instead of false.
+	AutoSyncClientVersion *bool `json:"autoSyncClientVersion,omitempty"`
 	ResponseHeaderTimeout time.Duration
 	StreamIdleTimeout     time.Duration
 }

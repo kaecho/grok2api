@@ -2,22 +2,30 @@ package settings
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
 
+	buildversioncheckapp "github.com/chenyme/grok2api/backend/internal/application/buildversioncheck"
 	settingsapp "github.com/chenyme/grok2api/backend/internal/application/settings"
 	"github.com/chenyme/grok2api/backend/internal/shared/response"
 	"github.com/gin-gonic/gin"
 )
 
-type Handler struct{ service *settingsapp.Service }
+type Handler struct {
+	service    *settingsapp.Service
+	buildCheck *buildversioncheckapp.Service
+}
 
-func NewHandler(service *settingsapp.Service) *Handler { return &Handler{service: service} }
+func NewHandler(service *settingsapp.Service, buildCheck *buildversioncheckapp.Service) *Handler {
+	return &Handler{service: service, buildCheck: buildCheck}
+}
 
 func (h *Handler) Register(router *gin.RouterGroup) {
 	router.GET("/settings", h.get)
 	router.PUT("/settings", h.update)
+	router.POST("/settings/provider-build/check", h.checkProviderBuild)
 }
 
 type settingsConfigDTO struct {
@@ -63,6 +71,7 @@ type providerBuildConfigDTO struct {
 	TokenAuth             string `json:"tokenAuth"`
 	TokenAuthConfigured   bool   `json:"tokenAuthConfigured"`
 	UserAgent             string `json:"userAgent"`
+	AutoSyncClientVersion *bool  `json:"autoSyncClientVersion,omitempty"`
 	ResponseHeaderTimeout string `json:"responseHeaderTimeout"`
 	StreamIdleTimeout     string `json:"streamIdleTimeout"`
 }
@@ -144,6 +153,7 @@ type accountsConfigDTO struct {
 type settingsResponse struct {
 	Config                   settingsConfigDTO              `json:"config"`
 	RecommendedProviderBuild providerBuildRecommendationDTO `json:"recommendedProviderBuild"`
+	UpstreamProviderBuild    *upstreamProviderBuildDTO      `json:"upstreamProviderBuild,omitempty"`
 	UpdatedAt                time.Time                      `json:"updatedAt"`
 	Revision                 uint64                         `json:"revision,string"`
 	RestartRequired          []string                       `json:"restartRequired"`
@@ -154,13 +164,32 @@ type providerBuildRecommendationDTO struct {
 	UserAgent     string `json:"userAgent"`
 }
 
+type upstreamProviderBuildDTO struct {
+	ClientVersion string     `json:"clientVersion"`
+	UserAgent     string     `json:"userAgent"`
+	Source        string     `json:"source"`
+	CheckedAt     *time.Time `json:"checkedAt,omitempty"`
+	Status        string     `json:"status"`
+	Error         string     `json:"error,omitempty"`
+}
+
+type checkProviderBuildRequest struct {
+	Apply bool `json:"apply"`
+}
+
+type checkProviderBuildResponse struct {
+	UpstreamProviderBuild upstreamProviderBuildDTO `json:"upstreamProviderBuild"`
+	Applied               bool                     `json:"applied"`
+	ProviderBuild         providerBuildConfigDTO   `json:"providerBuild"`
+}
+
 type updateRequest struct {
 	Revision uint64            `json:"revision,string"`
 	Config   settingsConfigDTO `json:"config" binding:"required"`
 }
 
 func (h *Handler) get(c *gin.Context) {
-	response.Success(c, http.StatusOK, newSettingsResponse(h.service.Get()))
+	response.Success(c, http.StatusOK, h.buildResponse(h.service.Get()))
 }
 
 func (h *Handler) update(c *gin.Context) {
@@ -182,7 +211,52 @@ func (h *Handler) update(c *gin.Context) {
 		response.Error(c, http.StatusInternalServerError, "settingsUpdateFailed", "保存运行设置失败")
 		return
 	}
-	response.Success(c, http.StatusOK, newSettingsResponse(result))
+	response.Success(c, http.StatusOK, h.buildResponse(result))
+}
+
+func (h *Handler) checkProviderBuild(c *gin.Context) {
+	if h.buildCheck == nil {
+		response.Error(c, http.StatusServiceUnavailable, "providerBuildCheckUnavailable", "Grok Build 版本检查服务不可用")
+		return
+	}
+	var request checkProviderBuildRequest
+	if c.Request.Body != nil && c.Request.ContentLength != 0 {
+		if err := c.ShouldBindJSON(&request); err != nil && !errors.Is(err, io.EOF) {
+			response.Error(c, http.StatusBadRequest, "invalidRequest", "请求参数无效: "+err.Error())
+			return
+		}
+	}
+	result, err := h.buildCheck.CheckAndSync(c.Request.Context(), request.Apply)
+	if err != nil && request.Apply {
+		if errors.Is(err, settingsapp.ErrInvalidInput) {
+			response.Error(c, http.StatusBadRequest, "settingsUpdateFailed", err.Error())
+			return
+		}
+		if errors.Is(err, settingsapp.ErrConflict) {
+			response.Error(c, http.StatusConflict, "settingsConflict", "设置已被其他会话更新，请刷新后重试")
+			return
+		}
+		response.Error(c, http.StatusInternalServerError, "settingsUpdateFailed", "应用 Grok Build 客户端版本失败")
+		return
+	}
+	providerBuild := result.ProviderBuild
+	if providerBuild.ClientVersion == "" && h.service != nil {
+		providerBuild = h.service.Get().Config.ProviderBuild
+	}
+	response.Success(c, http.StatusOK, checkProviderBuildResponse{
+		UpstreamProviderBuild: newUpstreamProviderBuildDTO(result.Upstream),
+		Applied:               result.Applied,
+		ProviderBuild:         newProviderBuildConfigDTO(providerBuild),
+	})
+}
+
+func (h *Handler) buildResponse(value settingsapp.Snapshot) settingsResponse {
+	result := newSettingsResponse(value)
+	if h.buildCheck != nil {
+		upstream := newUpstreamProviderBuildDTO(h.buildCheck.Snapshot())
+		result.UpstreamProviderBuild = &upstream
+	}
+	return result
 }
 
 func (value settingsConfigDTO) toApplication() settingsapp.EditableConfig {
@@ -194,8 +268,10 @@ func (value settingsConfigDTO) toApplication() settingsapp.EditableConfig {
 			BaseURL: value.ProviderBuild.BaseURL, FallbackBaseURL: value.ProviderBuild.FallbackBaseURL,
 			ClientVersion: value.ProviderBuild.ClientVersion, ClientIdentifier: value.ProviderBuild.ClientIdentifier,
 			TokenAuth: value.ProviderBuild.TokenAuth, UserAgent: value.ProviderBuild.UserAgent,
-			ResponseHeaderTimeout: value.ProviderBuild.ResponseHeaderTimeout,
-			StreamIdleTimeout:     value.ProviderBuild.StreamIdleTimeout,
+			AutoSyncClientVersion:         boolValue(value.ProviderBuild.AutoSyncClientVersion),
+			AutoSyncClientVersionProvided: value.ProviderBuild.AutoSyncClientVersion != nil,
+			ResponseHeaderTimeout:         value.ProviderBuild.ResponseHeaderTimeout,
+			StreamIdleTimeout:             value.ProviderBuild.StreamIdleTimeout,
 		},
 		ProviderWeb: settingsapp.ProviderWebConfig{
 			BaseURL: value.ProviderWeb.BaseURL, QuotaTimeout: value.ProviderWeb.QuotaTimeout,
@@ -279,14 +355,7 @@ func newSettingsResponse(value settingsapp.Snapshot) settingsResponse {
 	return settingsResponse{
 		Config: settingsConfigDTO{
 			Server: serverConfigDTO{MaxConcurrentRequests: config.Server.MaxConcurrentRequests},
-			ProviderBuild: providerBuildConfigDTO{
-				BaseURL: config.ProviderBuild.BaseURL, FallbackBaseURL: config.ProviderBuild.FallbackBaseURL,
-				ClientVersion: config.ProviderBuild.ClientVersion, ClientIdentifier: config.ProviderBuild.ClientIdentifier,
-				TokenAuth:           config.ProviderBuild.TokenAuth,
-				TokenAuthConfigured: strings.TrimSpace(config.ProviderBuild.TokenAuth) != "", UserAgent: config.ProviderBuild.UserAgent,
-				ResponseHeaderTimeout: config.ProviderBuild.ResponseHeaderTimeout,
-				StreamIdleTimeout:     config.ProviderBuild.StreamIdleTimeout,
-			},
+			ProviderBuild: newProviderBuildConfigDTO(config.ProviderBuild),
 			ProviderWeb: providerWebConfigDTO{
 				BaseURL: config.ProviderWeb.BaseURL, QuotaTimeout: config.ProviderWeb.QuotaTimeout,
 				StatsigMode: config.ProviderWeb.StatsigMode, StatsigManualConfigured: config.ProviderWeb.StatsigManualConfigured,
@@ -351,6 +420,35 @@ func newSettingsResponse(value settingsapp.Snapshot) settingsResponse {
 			UserAgent:     value.RecommendedProviderBuild.UserAgent,
 		},
 		UpdatedAt: value.UpdatedAt, Revision: value.Revision, RestartRequired: value.RestartRequired,
+	}
+}
+
+func newProviderBuildConfigDTO(value settingsapp.ProviderBuildConfig) providerBuildConfigDTO {
+	return providerBuildConfigDTO{
+		BaseURL: value.BaseURL, FallbackBaseURL: value.FallbackBaseURL,
+		ClientVersion: value.ClientVersion, ClientIdentifier: value.ClientIdentifier,
+		TokenAuth:             value.TokenAuth,
+		TokenAuthConfigured:   strings.TrimSpace(value.TokenAuth) != "",
+		UserAgent:             value.UserAgent,
+		AutoSyncClientVersion: boolPointer(value.AutoSyncClientVersion),
+		ResponseHeaderTimeout: value.ResponseHeaderTimeout,
+		StreamIdleTimeout:     value.StreamIdleTimeout,
+	}
+}
+
+func newUpstreamProviderBuildDTO(value buildversioncheckapp.Snapshot) upstreamProviderBuildDTO {
+	var checkedAt *time.Time
+	if value.CheckedAt != nil {
+		ts := *value.CheckedAt
+		checkedAt = &ts
+	}
+	return upstreamProviderBuildDTO{
+		ClientVersion: value.ClientVersion,
+		UserAgent:     value.UserAgent,
+		Source:        value.Source,
+		CheckedAt:     checkedAt,
+		Status:        string(value.Status),
+		Error:         value.Error,
 	}
 }
 

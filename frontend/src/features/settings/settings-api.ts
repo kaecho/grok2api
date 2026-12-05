@@ -1,13 +1,43 @@
 import { resolveEgressProxyMode, type EgressProxyMode } from "@/features/settings/egress-proxy-mode";
+import {
+  normalizeUpstreamProviderBuild,
+  type UpstreamProviderBuildDTO,
+  type UpstreamProviderBuildStatus,
+  type UpstreamProviderBuildWireDTO,
+} from "@/features/settings/provider-build-version";
 import { apiRequest } from "@/shared/api/client";
-import { createObjectDecoder, decodeBooleanResult, hasShape, isArrayOf, isBoolean, isNumber, isOneOf, isOptional, isRecordOf, isString } from "@/shared/api/decoder";
+import { createObjectDecoder, decodeBooleanResult, hasShape, isArrayOf, isBoolean, isNumber, isOneOf, isOptional, isRecordOf, isString, type ValueValidator } from "@/shared/api/decoder";
 import type { SortOrder } from "@/shared/lib/table-sort";
 
-export type { EgressProxyMode };
+export type { EgressProxyMode, UpstreamProviderBuildDTO, UpstreamProviderBuildStatus };
+
+export type ProviderBuildConfig = {
+  baseURL: string;
+  fallbackBaseURL: string;
+  clientVersion: string;
+  clientIdentifier: string;
+  tokenAuth: string;
+  tokenAuthConfigured: boolean;
+  userAgent: string;
+  autoSyncClientVersion: boolean;
+  responseHeaderTimeout: string;
+  streamIdleTimeout: string;
+};
+
+export type ProviderBuildVersionStateDTO = Pick<
+  ProviderBuildConfig,
+  "clientVersion" | "userAgent" | "autoSyncClientVersion"
+>;
+
+export type CheckProviderBuildVersionResultDTO = {
+  upstreamProviderBuild: UpstreamProviderBuildDTO;
+  applied: boolean;
+  providerBuild: ProviderBuildVersionStateDTO;
+};
 
 export type SettingsConfigDTO = {
   server: { maxConcurrentRequests: number };
-  providerBuild: { baseURL: string; fallbackBaseURL: string; clientVersion: string; clientIdentifier: string; tokenAuth: string; tokenAuthConfigured: boolean; userAgent: string; responseHeaderTimeout: string; streamIdleTimeout: string };
+  providerBuild: ProviderBuildConfig;
   providerWeb: {
     baseURL: string; quotaTimeout: string; chatTimeout: string; streamIdleTimeout: string; imageTimeout: string; videoTimeout: string;
     statsigMode: "manual" | "url"; statsigManualValue?: string; statsigManualConfigured: boolean; statsigSignerURL: string;
@@ -115,14 +145,26 @@ export type EgressUnhealthyCleanupPreviewDTO = { nodes: number; boundAccounts: n
 export type SettingsSnapshotDTO = {
   config: SettingsConfigDTO;
   recommendedProviderBuild: { clientVersion: string; userAgent: string };
+  upstreamProviderBuild?: UpstreamProviderBuildDTO;
   updatedAt: string;
   revision: string;
   restartRequired: string[];
 };
 
+const isOptionalNullableString: ValueValidator = (value) => value === undefined || value === null || isString(value);
+
+const upstreamProviderBuildValidator = hasShape({
+  clientVersion: isOptionalNullableString,
+  userAgent: isOptionalNullableString,
+  source: isOptionalNullableString,
+  checkedAt: isOptionalNullableString,
+  status: isOneOf("idle", "ok", "error"),
+  error: isOptionalNullableString,
+});
+
 const settingsConfigValidator = hasShape({
   server: hasShape({ maxConcurrentRequests: isNumber }),
-  providerBuild: hasShape({ baseURL: isString, fallbackBaseURL: isString, clientVersion: isString, clientIdentifier: isString, tokenAuth: isString, tokenAuthConfigured: isBoolean, userAgent: isString, responseHeaderTimeout: isString, streamIdleTimeout: isString }),
+  providerBuild: hasShape({ baseURL: isString, fallbackBaseURL: isString, clientVersion: isString, clientIdentifier: isString, tokenAuth: isString, tokenAuthConfigured: isBoolean, userAgent: isString, autoSyncClientVersion: isOptional(isBoolean), responseHeaderTimeout: isString, streamIdleTimeout: isString }),
   providerWeb: hasShape({
     baseURL: isString, quotaTimeout: isString, chatTimeout: isString, streamIdleTimeout: isOptional(isString), imageTimeout: isString, videoTimeout: isString,
     statsigMode: isOneOf("manual", "url"), statsigManualValue: isOptional(isString), statsigManualConfigured: isBoolean,
@@ -167,13 +209,25 @@ const defaultAccountsConfig = (): SettingsConfigDTO["accounts"] => ({
   autoCleanReauthMinAge: "1h",
   autoCleanIncludeDisabled: false,
 });
-function withSettingsDefaults(snapshot: SettingsSnapshotDTO): SettingsSnapshotDTO {
+type SettingsSnapshotWireDTO = Omit<SettingsSnapshotDTO, "config" | "upstreamProviderBuild"> & {
+  config: Omit<SettingsConfigDTO, "providerBuild"> & {
+    providerBuild: Omit<ProviderBuildConfig, "autoSyncClientVersion"> & { autoSyncClientVersion?: boolean };
+  };
+  upstreamProviderBuild?: UpstreamProviderBuildWireDTO | null;
+};
+
+function withSettingsDefaults(snapshot: SettingsSnapshotWireDTO): SettingsSnapshotDTO {
   const accounts = snapshot.config.accounts ?? defaultAccountsConfig();
   const segmentedSelector = snapshot.config.routing.segmentedSelector ?? { enabled: true, minCandidates: 3000, windowSize: 64 };
   return {
     ...snapshot,
+    upstreamProviderBuild: normalizeUpstreamProviderBuild(snapshot.upstreamProviderBuild),
     config: {
       ...snapshot.config,
+      providerBuild: {
+        ...snapshot.config.providerBuild,
+        autoSyncClientVersion: snapshot.config.providerBuild.autoSyncClientVersion ?? true,
+      },
       providerWeb: {
         ...snapshot.config.providerWeb,
         streamIdleTimeout: snapshot.config.providerWeb.streamIdleTimeout || "1m30s",
@@ -211,14 +265,53 @@ function withSettingsDefaults(snapshot: SettingsSnapshotDTO): SettingsSnapshotDT
     },
   };
 }
-const decodeSettingsSnapshotRaw = createObjectDecoder<SettingsSnapshotDTO>("settings", {
+const decodeSettingsSnapshotRaw = createObjectDecoder<SettingsSnapshotWireDTO>("settings", {
   config: settingsConfigValidator,
   recommendedProviderBuild: hasShape({ clientVersion: isString, userAgent: isString }),
+  upstreamProviderBuild: isOptional((value) => value === null || upstreamProviderBuildValidator(value)),
   updatedAt: isString,
   revision: isString,
   restartRequired: isArrayOf(isString),
 });
 const decodeSettingsSnapshot = (value: unknown) => withSettingsDefaults(decodeSettingsSnapshotRaw(value));
+
+type CheckProviderBuildVersionWireDTO = {
+  upstreamProviderBuild: UpstreamProviderBuildWireDTO;
+  applied: boolean;
+  providerBuild: {
+    clientVersion: string;
+    userAgent: string;
+    autoSyncClientVersion?: boolean;
+  };
+};
+
+const decodeCheckProviderBuildVersionResultRaw = createObjectDecoder<CheckProviderBuildVersionWireDTO>("provider build version check", {
+  upstreamProviderBuild: upstreamProviderBuildValidator,
+  applied: isBoolean,
+  providerBuild: hasShape({
+    clientVersion: isString,
+    userAgent: isString,
+    autoSyncClientVersion: isOptional(isBoolean),
+  }),
+});
+
+const decodeCheckProviderBuildVersionResult = (value: unknown): CheckProviderBuildVersionResultDTO => {
+  const decoded = decodeCheckProviderBuildVersionResultRaw(value);
+  return {
+    upstreamProviderBuild: normalizeUpstreamProviderBuild(decoded.upstreamProviderBuild) ?? {
+      clientVersion: "",
+      userAgent: "",
+      source: "",
+      status: "idle",
+    },
+    applied: decoded.applied,
+    providerBuild: {
+      clientVersion: decoded.providerBuild.clientVersion,
+      userAgent: decoded.providerBuild.userAgent,
+      autoSyncClientVersion: decoded.providerBuild.autoSyncClientVersion ?? true,
+    },
+  };
+};
 const egressIPProbeValidator = hasShape({
   status: isOneOf("unknown", "healthy", "unhealthy"), testedAt: isOptional(isString), latencyMs: isNumber, exitIp: isOptional(isString), error: isOptional(isString),
 });
@@ -357,6 +450,14 @@ export function getSettings(): Promise<SettingsSnapshotDTO> {
 
 export function updateSettings(revision: string, config: SettingsConfigDTO): Promise<SettingsSnapshotDTO> {
   return apiRequest("/api/admin/v1/settings", { method: "PUT", body: { revision, config } }, decodeSettingsSnapshot);
+}
+
+export function checkProviderBuildVersion(options?: { apply?: boolean }): Promise<CheckProviderBuildVersionResultDTO> {
+  return apiRequest(
+    "/api/admin/v1/settings/provider-build/check",
+    options !== undefined ? { method: "POST", body: options } : { method: "POST" },
+    decodeCheckProviderBuildVersionResult,
+  );
 }
 
 type ListEgressNodesInput = {

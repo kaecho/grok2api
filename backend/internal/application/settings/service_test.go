@@ -989,3 +989,84 @@ func TestUpdateAutoDeleteConsoleUnlinkedDefaultsOffAndRoundTrips(t *testing.T) {
 		t.Fatal("omitted field reset the switch")
 	}
 }
+
+func TestProviderBuildAutoSyncDefaultsTruePreservesLegacyAndExplicitFalse(t *testing.T) {
+	cfg := testConfig(t)
+	if !cfg.Provider.Build.AutoSyncClientVersion {
+		t.Fatal("AutoSyncClientVersion must default to true")
+	}
+	// Legacy persisted payload lacking AutoSyncClientVersion defaults to true.
+	legacyDomain := toDomainConfig(cfg)
+	legacyDomain.ProviderBuild.AutoSyncClientVersion = nil
+	legacyRepo := &runtimeSettingsRepositoryStub{value: legacyDomain, found: true, revision: 3}
+	loadedLegacy, _, _, err := LoadPersisted(context.Background(), cfg, legacyRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !loadedLegacy.Provider.Build.AutoSyncClientVersion {
+		t.Fatal("legacy persisted payload omitting autoSyncClientVersion must default to true")
+	}
+
+	// Explicit false persists and survives LoadPersisted, while omitted HTTP field preserves false.
+	repo := &runtimeSettingsRepositoryStub{}
+	var applied config.Config
+	service := NewService(cfg, time.Time{}, 0, repo, nil, func(next config.Config) { applied = next })
+	input := service.Get().Config
+	input.ProviderBuild.AutoSyncClientVersion = false
+	input.ProviderBuild.AutoSyncClientVersionProvided = true
+	snap, err := service.Update(context.Background(), service.Get().Revision, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if applied.Provider.Build.AutoSyncClientVersion || snap.Config.ProviderBuild.AutoSyncClientVersion {
+		t.Fatalf("explicit false was not applied: applied=%v snap=%v", applied.Provider.Build.AutoSyncClientVersion, snap.Config.ProviderBuild.AutoSyncClientVersion)
+	}
+	if repo.value.ProviderBuild.AutoSyncClientVersion == nil || *repo.value.ProviderBuild.AutoSyncClientVersion {
+		t.Fatalf("explicit false was not persisted: %#v", repo.value.ProviderBuild.AutoSyncClientVersion)
+	}
+	reloaded, _, _, err := LoadPersisted(context.Background(), cfg, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Provider.Build.AutoSyncClientVersion {
+		t.Fatal("explicit saved false was overwritten on LoadPersisted")
+	}
+
+	// Older client omitting autoSyncClientVersion must preserve explicit false.
+	omittedInput := snap.Config
+	omittedInput.ProviderBuild.AutoSyncClientVersion = true
+	omittedInput.ProviderBuild.AutoSyncClientVersionProvided = false
+	snap, err = service.Update(context.Background(), snap.Revision, omittedInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Config.ProviderBuild.AutoSyncClientVersion || applied.Provider.Build.AutoSyncClientVersion {
+		t.Fatal("omitted autoSyncClientVersion overwrote explicit false")
+	}
+}
+
+func TestUpdateProviderBuildClientVersionUpdatesAtomicallyAndChecksRevision(t *testing.T) {
+	cfg := testConfig(t)
+	repo := &runtimeSettingsRepositoryStub{}
+	var applied config.Config
+	notifyCount := 0
+	service := NewService(cfg, time.Time{}, 0, repo, func(context.Context) { notifyCount++ }, func(next config.Config) { applied = next })
+
+	if _, err := service.UpdateProviderBuildClientVersion(context.Background(), 99, "1.0.104", "grok-shell/1.0.104 (linux; x86_64)"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale revision error = %v, want ErrConflict", err)
+	}
+	if _, err := service.UpdateProviderBuildClientVersion(context.Background(), 0, "  ", "grok-shell/1.0.104 (linux; x86_64)"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("empty client version error = %v, want ErrInvalidInput", err)
+	}
+
+	snap, err := service.UpdateProviderBuildClientVersion(context.Background(), 0, "1.0.104", "grok-shell/1.0.104 (linux; x86_64)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Revision != 1 || snap.Config.ProviderBuild.ClientVersion != "1.0.104" || snap.Config.ProviderBuild.UserAgent != "grok-shell/1.0.104 (linux; x86_64)" {
+		t.Fatalf("updated snapshot = %#v", snap.Config.ProviderBuild)
+	}
+	if applied.Provider.Build.ClientVersion != "1.0.104" || notifyCount != 1 {
+		t.Fatalf("apply/notify not invoked: applied=%q notifyCount=%d", applied.Provider.Build.ClientVersion, notifyCount)
+	}
+}

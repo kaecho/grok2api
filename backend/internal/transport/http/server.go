@@ -11,6 +11,7 @@ import (
 	accountsyncapp "github.com/chenyme/grok2api/backend/internal/application/accountsync"
 	adminauthapp "github.com/chenyme/grok2api/backend/internal/application/adminauth"
 	auditapp "github.com/chenyme/grok2api/backend/internal/application/audit"
+	buildversioncheckapp "github.com/chenyme/grok2api/backend/internal/application/buildversioncheck"
 	clientkeyapp "github.com/chenyme/grok2api/backend/internal/application/clientkey"
 	dashboardapp "github.com/chenyme/grok2api/backend/internal/application/dashboard"
 	egressapp "github.com/chenyme/grok2api/backend/internal/application/egress"
@@ -66,6 +67,7 @@ type Dependencies struct {
 	QualityGuardToken      string
 	QualityGuardProbe      egressapp.QualityProbeInput
 	Updates                *updatecheckapp.Service
+	BuildVersionCheck      *buildversioncheckapp.Service
 }
 
 type ReadinessComponent struct {
@@ -156,7 +158,7 @@ func New(deps Dependencies) *gin.Engine {
 	auditHandler.Register(adminProtected)
 	dashboardhttp.NewHandler(deps.Dashboard).Register(adminProtected)
 	mediaHandler.RegisterAdmin(adminProtected)
-	settingshttp.NewHandler(deps.Settings).Register(adminProtected)
+	settingshttp.NewHandler(deps.Settings, deps.BuildVersionCheck).Register(adminProtected)
 	egressHandler := egresshttp.NewHandler(deps.Egress, deps.QualityGuardStatePath, deps.QualityGuardConfigPath).WithQualityGuardProbe(deps.QualityGuardProbe)
 	egressHandler.Register(adminProtected)
 	systemhttp.NewHandler(func() string {

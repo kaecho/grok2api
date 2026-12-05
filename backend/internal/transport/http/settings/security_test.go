@@ -206,3 +206,29 @@ func TestLegacySettingsRequestMayOmitManagedClearance(t *testing.T) {
 		t.Fatal("missing managed-clearance fields were treated as an explicit update")
 	}
 }
+
+func TestAutoSyncClientVersionPresenceIsPreserved(t *testing.T) {
+	response := newSettingsResponse(settingsapp.Snapshot{Config: settingsapp.EditableConfig{
+		ProviderBuild: settingsapp.ProviderBuildConfig{AutoSyncClientVersion: true},
+	}})
+	if response.Config.ProviderBuild.AutoSyncClientVersion == nil || !*response.Config.ProviderBuild.AutoSyncClientVersion {
+		t.Fatal("autoSyncClientVersion was lost from settings response")
+	}
+
+	var legacy settingsConfigDTO
+	if err := json.Unmarshal([]byte(`{"providerBuild":{"clientVersion":"1.0.60"}}`), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if legacy.toApplication().ProviderBuild.AutoSyncClientVersionProvided {
+		t.Fatal("missing autoSyncClientVersion was treated as an explicit update")
+	}
+
+	var explicit settingsConfigDTO
+	if err := json.Unmarshal([]byte(`{"providerBuild":{"clientVersion":"1.0.60","autoSyncClientVersion":false}}`), &explicit); err != nil {
+		t.Fatal(err)
+	}
+	input := explicit.toApplication()
+	if !input.ProviderBuild.AutoSyncClientVersionProvided || input.ProviderBuild.AutoSyncClientVersion {
+		t.Fatalf("explicit false autoSyncClientVersion was lost: %#v", input.ProviderBuild)
+	}
+}

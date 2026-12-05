@@ -1,4 +1,4 @@
-import { RotateCcw, Sparkles } from "lucide-react";
+import { AlertCircle, RefreshCw, RotateCcw, Sparkles } from "lucide-react";
 import { type ReactNode, useRef, useState } from "react";
 import { Controller } from "react-hook-form";
 import { useTranslation } from "react-i18next";
@@ -16,14 +16,16 @@ import { Textarea } from "@/components/ui/textarea";
 import { EgressNodes } from "@/features/settings/egress-nodes";
 import { VersionUpdateSection } from "@/features/system/version-update";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { isByteSizeUnit, isDurationUnit, MAX_ROUTING_ATTEMPTS, type ByteSizeValue, type DurationValue, UNLIMITED_ROUTING_ATTEMPTS } from "@/features/settings/settings-model";
+import { type UpstreamProviderBuildDTO } from "@/features/settings/settings-api";
+import { isByteSizeUnit, isDurationUnit, MAX_ROUTING_ATTEMPTS, resolveUpstreamTargetUserAgent, syncProviderBuildUserAgent, type ByteSizeValue, type DurationValue, UNLIMITED_ROUTING_ATTEMPTS } from "@/features/settings/settings-model";
 import { useSettings } from "@/features/settings/use-settings";
 import { ErrorState } from "@/shared/components/data-state";
 import { cn } from "@/shared/lib/cn";
+import { formatDateTime } from "@/shared/lib/format";
 
 export function SettingsPage() {
   const { t } = useTranslation();
-  const { form, settingsQuery, updateMutation, reset } = useSettings();
+  const { form, settingsQuery, updateMutation, checkProviderBuildMutation, reset } = useSettings();
   const [autoCleanConfirm, setAutoCleanConfirm] = useState<"enabled" | "includeDisabled" | null>(null);
   const [unlimitedAttemptsConfirm, setUnlimitedAttemptsConfirm] = useState(false);
   const limitedRoutingAttemptsRef = useRef(3);
@@ -42,12 +44,25 @@ export function SettingsPage() {
   const draftClearanceMode = form.watch("providerWeb.clearanceMode");
   const activeClearanceMode = snapshot?.config.providerWeb.clearanceMode ?? draftClearanceMode;
   const statsigManualConfigured = form.watch("providerWeb.statsigManualConfigured");
-  const buildClientVersion = form.watch("providerBuild.clientVersion");
-  const buildUserAgent = form.watch("providerBuild.userAgent");
+  const buildClientVersion = form.watch("providerBuild.clientVersion") ?? "";
+  const buildUserAgent = form.watch("providerBuild.userAgent") ?? "";
   const recommendedBuild = snapshot?.recommendedProviderBuild;
+  const upstreamBuild = snapshot?.upstreamProviderBuild;
   const recommendedBuildApplied = recommendedBuild != null
     && buildClientVersion === recommendedBuild.clientVersion
     && buildUserAgent === recommendedBuild.userAgent;
+  const hasUpstreamBuild = Boolean(upstreamBuild?.clientVersion);
+  const upstreamTargetUserAgent = upstreamBuild?.clientVersion
+    ? resolveUpstreamTargetUserAgent(buildUserAgent, buildClientVersion, upstreamBuild)
+    : "";
+  const upstreamBuildApplied = hasUpstreamBuild
+    && buildClientVersion === upstreamBuild?.clientVersion
+    && buildUserAgent === upstreamTargetUserAgent;
+  const syncUpstreamBuild = () => {
+    if (!upstreamBuild?.clientVersion) return;
+    form.setValue("providerBuild.clientVersion", upstreamBuild.clientVersion, { shouldDirty: true, shouldTouch: true, shouldValidate: true });
+    form.setValue("providerBuild.userAgent", upstreamTargetUserAgent, { shouldDirty: true, shouldTouch: true, shouldValidate: true });
+  };
   const syncRecommendedBuild = () => {
     if (!recommendedBuild) return;
     form.setValue("providerBuild.clientVersion", recommendedBuild.clientVersion, { shouldDirty: true, shouldTouch: true, shouldValidate: true });
@@ -94,21 +109,115 @@ export function SettingsPage() {
           <SettingsPane value="build">
           <SettingsSection
             title={t("models.providerGrokBuild")}
-            action={recommendedBuild && !recommendedBuildApplied ? (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button type="button" variant="secondary" size="sm" disabled={loading || updateMutation.isPending} onClick={syncRecommendedBuild}>
-                    <Sparkles />{t("settings.provider.syncRecommendedVersion")}
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>{t("settings.provider.syncRecommendedVersionDescription")}</TooltipContent>
-              </Tooltip>
-            ) : undefined}
+            action={(
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={loading || updateMutation.isPending || checkProviderBuildMutation.isPending}
+                  onClick={() => checkProviderBuildMutation.mutate(undefined)}
+                >
+                  <RefreshCw className={cn(checkProviderBuildMutation.isPending && "animate-spin")} />
+                  {t("settings.provider.checkLatestVersion")}
+                </Button>
+                {hasUpstreamBuild && !upstreamBuildApplied ? (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        disabled={loading || updateMutation.isPending || checkProviderBuildMutation.isPending}
+                        onClick={syncUpstreamBuild}
+                      >
+                        <Sparkles />{t("settings.provider.syncUpstreamVersion")}
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>{t("settings.provider.syncUpstreamVersionDescription")}</TooltipContent>
+                  </Tooltip>
+                ) : null}
+                {recommendedBuild && !recommendedBuildApplied ? (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        disabled={loading || updateMutation.isPending || checkProviderBuildMutation.isPending}
+                        onClick={syncRecommendedBuild}
+                      >
+                        <RotateCcw />{t("settings.provider.syncRecommendedVersion")}
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>{t("settings.provider.syncRecommendedVersionDescription")}</TooltipContent>
+                  </Tooltip>
+                ) : null}
+              </div>
+            )}
           >
             <div className="space-y-0">
               <SettingsField controlId="provider-base-url" className="sm:col-span-2" label={t("settings.provider.baseURL")} description={t("settings.provider.baseURLHelp")} error={form.formState.errors.providerBuild?.baseURL?.message}><Input id="provider-base-url" {...form.register("providerBuild.baseURL")} /></SettingsField>
               <SettingsField controlId="provider-fallback-base-url" className="sm:col-span-2" label={t("settings.provider.fallbackBaseURL")} description={t("settings.provider.fallbackBaseURLHelp")} error={form.formState.errors.providerBuild?.fallbackBaseURL?.message}><Input id="provider-fallback-base-url" {...form.register("providerBuild.fallbackBaseURL")} /></SettingsField>
-              <SettingsField controlId="provider-client-version" label={t("settings.provider.clientVersion")} description={t("settings.provider.clientVersionHelp")} badge={recommendedBuild ? t("settings.provider.recommendedVersion", { version: recommendedBuild.clientVersion }) : undefined} error={form.formState.errors.providerBuild?.clientVersion?.message}><Input id="provider-client-version" {...form.register("providerBuild.clientVersion")} /></SettingsField>
+              <SettingsField
+                controlId="provider-client-version"
+                label={t("settings.provider.clientVersion")}
+                description={t("settings.provider.clientVersionHelp")}
+                badges={(
+                  <ProviderBuildVersionBadges
+                    recommendedVersion={recommendedBuild?.clientVersion}
+                    upstream={upstreamBuild}
+                  />
+                )}
+                error={form.formState.errors.providerBuild?.clientVersion?.message}
+              >
+                <Controller
+                  control={form.control}
+                  name="providerBuild.clientVersion"
+                  render={({ field }) => (
+                    <Input
+                      id="provider-client-version"
+                      ref={field.ref}
+                      name={field.name}
+                      value={field.value ?? ""}
+                      onBlur={field.onBlur}
+                      onChange={(event) => {
+                        const prevVersion = field.value ?? "";
+                        const nextVersion = event.currentTarget.value;
+                        field.onChange(nextVersion);
+                        const currentUA = form.getValues("providerBuild.userAgent") ?? "";
+                        const syncedUA = syncProviderBuildUserAgent(currentUA, prevVersion, nextVersion);
+                        if (syncedUA !== currentUA) {
+                          form.setValue("providerBuild.userAgent", syncedUA, {
+                            shouldDirty: true,
+                            shouldTouch: true,
+                            shouldValidate: true,
+                          });
+                        }
+                      }}
+                    />
+                  )}
+                />
+              </SettingsField>
+              <SettingsField
+                controlId="provider-auto-sync-client-version"
+                label={t("settings.provider.autoSyncClientVersion")}
+                description={t("settings.provider.autoSyncClientVersionHelp")}
+              >
+                <Controller
+                  control={form.control}
+                  name="providerBuild.autoSyncClientVersion"
+                  render={({ field }) => (
+                    <div className="flex h-9 items-center">
+                      <Switch
+                        id="provider-auto-sync-client-version"
+                        checked={Boolean(field.value)}
+                        onCheckedChange={field.onChange}
+                      />
+                    </div>
+                  )}
+                />
+              </SettingsField>
               <SettingsField controlId="provider-client-identifier" label={t("settings.provider.clientIdentifier")} description={t("settings.provider.clientIdentifierHelp")} error={form.formState.errors.providerBuild?.clientIdentifier?.message}><Input id="provider-client-identifier" {...form.register("providerBuild.clientIdentifier")} /></SettingsField>
               <SettingsField controlId="provider-token-auth" label={t("settings.provider.tokenAuth")} description={t("settings.provider.tokenAuthHelp")} error={form.formState.errors.providerBuild?.tokenAuth?.message}><Input id="provider-token-auth" autoComplete="off" {...form.register("providerBuild.tokenAuth")} /></SettingsField>
               <SettingsField controlId="provider-user-agent" label={t("settings.provider.userAgent")} description={t("settings.provider.userAgentHelp")} error={form.formState.errors.providerBuild?.userAgent?.message}><Input id="provider-user-agent" {...form.register("providerBuild.userAgent")} /></SettingsField>
@@ -665,10 +774,81 @@ function SettingsPane({ value, children }: { value: string; children: ReactNode 
   );
 }
 
+function ProviderBuildVersionBadges({
+  recommendedVersion,
+  upstream,
+}: {
+  recommendedVersion?: string;
+  upstream?: UpstreamProviderBuildDTO;
+}) {
+  const { t, i18n } = useTranslation();
+  const formattedCheckedAt = upstream?.checkedAt ? formatDateTime(upstream.checkedAt, i18n.language) : null;
+  const checkedAtLabel = formattedCheckedAt && formattedCheckedAt !== "-" ? formattedCheckedAt : null;
+
+  return (
+    <>
+      {recommendedVersion ? (
+        <Badge variant="secondary" className="shrink-0 text-[10px]">
+          {t("settings.provider.recommendedVersion", { version: recommendedVersion })}
+        </Badge>
+      ) : null}
+      {upstream?.clientVersion ? (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span tabIndex={0} className="inline-flex shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring">
+              <Badge
+                variant={upstream.status === "error" ? "outline" : "default"}
+                className="cursor-default text-[10px]"
+              >
+                {t("settings.provider.upstreamVersion", { version: upstream.clientVersion })}
+              </Badge>
+            </span>
+          </TooltipTrigger>
+          <TooltipContent className="space-y-0.5 text-xs">
+            <p>{t("settings.provider.upstreamSource", { source: upstream.source || "-" })}</p>
+            {checkedAtLabel ? <p>{t("settings.provider.upstreamCheckedAt", { time: checkedAtLabel })}</p> : null}
+          </TooltipContent>
+        </Tooltip>
+      ) : null}
+      {upstream?.status === "error" ? (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span tabIndex={0} className="inline-flex shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring">
+              <Badge variant="destructive" className="cursor-default gap-1 text-[10px]">
+                <AlertCircle className="size-3" />
+                {t("settings.provider.upstreamCheckError")}
+              </Badge>
+            </span>
+          </TooltipTrigger>
+          <TooltipContent className="max-w-xs space-y-0.5 break-words text-xs">
+            <p>{upstream.error ? t("settings.provider.upstreamErrorReason", { error: upstream.error }) : t("settings.provider.checkUpstreamFailed")}</p>
+            {upstream.source ? <p>{t("settings.provider.upstreamSource", { source: upstream.source })}</p> : null}
+            {checkedAtLabel ? <p>{t("settings.provider.upstreamCheckedAt", { time: checkedAtLabel })}</p> : null}
+          </TooltipContent>
+        </Tooltip>
+      ) : null}
+      {upstream && upstream.status === "idle" && !upstream.clientVersion ? (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span tabIndex={0} className="inline-flex shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring">
+              <Badge variant="outline" className="cursor-default text-[10px] text-muted-foreground">
+                {t("settings.provider.upstreamPending")}
+              </Badge>
+            </span>
+          </TooltipTrigger>
+          <TooltipContent className="text-xs">
+            {t("settings.provider.upstreamPendingHelp")}
+          </TooltipContent>
+        </Tooltip>
+      ) : null}
+    </>
+  );
+}
+
 function SettingsSection({ title, action, children }: { title: string; action?: ReactNode; children: ReactNode }) {
   return (
     <section className="space-y-3">
-      <div className="flex min-h-8 items-center justify-between gap-3 px-1">
+      <div className="flex min-h-8 flex-wrap items-center justify-between gap-3 px-1">
         <h2 className="text-sm font-medium tracking-tight">{title}</h2>
         {action}
       </div>
@@ -677,15 +857,16 @@ function SettingsSection({ title, action, children }: { title: string; action?: 
   );
 }
 
-function SettingsField({ controlId, label, badge, description, error, className, children }: { controlId: string; label: string; badge?: string; description?: string; error?: string; className?: string; children: ReactNode }) {
+function SettingsField({ controlId, label, badge, badges, description, error, className, children }: { controlId: string; label: string; badge?: string; badges?: ReactNode; description?: string; error?: string; className?: string; children: ReactNode }) {
   const { t } = useTranslation();
   return (
     <div className={cn("min-w-0 py-4", className)}>
       <div className="grid min-w-0 gap-2.5 sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)] sm:items-center sm:gap-8">
         <div className="min-w-0">
-          <div className="flex min-h-5 items-center gap-2">
+          <div className="flex min-h-5 flex-wrap items-center gap-2">
             <Label htmlFor={controlId} className="text-xs font-medium">{label}</Label>
             {badge ? <Badge variant="secondary" className="shrink-0 text-[10px]">{badge}</Badge> : null}
+            {badges}
           </div>
           {description ? <p className="mt-1 max-w-xl text-xs leading-5 text-muted-foreground">{description}</p> : null}
           {error ? <p className="mt-1 text-xs text-destructive">{t("settings.invalidValue")}</p> : null}

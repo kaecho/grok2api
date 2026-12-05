@@ -156,6 +156,7 @@ type BuildProviderConfig struct {
 	ClientIdentifier      string   `yaml:"clientIdentifier"`
 	TokenAuth             string   `yaml:"tokenAuth"`
 	UserAgent             string   `yaml:"userAgent"`
+	AutoSyncClientVersion bool     `yaml:"autoSyncClientVersion"`
 	ResponseHeaderTimeout Duration `yaml:"-"`
 	StreamIdleTimeout     Duration `yaml:"-"`
 }
@@ -904,8 +905,9 @@ func defaultConfig() Config {
 			Build: BuildProviderConfig{
 				BaseURL: "https://cli-chat-proxy.grok.com/v1", FallbackBaseURL: DefaultBuildFallbackBaseURL,
 				ClientVersion: RecommendedBuildClientVersion, ClientIdentifier: "grok-shell", TokenAuth: "xai-grok-cli",
-				UserAgent: RecommendedBuildUserAgent, ResponseHeaderTimeout: Duration(settingsdomain.DefaultBuildResponseHeaderTimeout),
-				StreamIdleTimeout: Duration(settingsdomain.DefaultBuildStreamIdleTimeout),
+				UserAgent: RecommendedBuildUserAgent, AutoSyncClientVersion: true,
+				ResponseHeaderTimeout: Duration(settingsdomain.DefaultBuildResponseHeaderTimeout),
+				StreamIdleTimeout:     Duration(settingsdomain.DefaultBuildStreamIdleTimeout),
 			},
 			Web: WebProviderConfig{
 				BaseURL: "https://grok.com", StatsigMode: StatsigModeURL, StatsigSignerURL: DefaultStatsigSignerURL,
