@@ -418,6 +418,9 @@ func (s *Service) RunMaintenance(ctx context.Context) error {
 		return err
 	}
 	var resultErr error
+	if _, stickyErr := s.EnsureStickyUUIDsIfActive(ctx); stickyErr != nil {
+		resultErr = errors.Join(resultErr, stickyErr)
+	}
 	sources, err := operations.ListDueEgressSources(ctx, time.Now().UTC(), 3)
 	if err != nil {
 		resultErr = errors.Join(resultErr, err)

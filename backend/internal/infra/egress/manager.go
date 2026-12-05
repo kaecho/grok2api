@@ -50,7 +50,7 @@ const egressIPv4ProbeEndpoint = "https://ipinfo.io/json"
 const egressIPv6ProbeEndpoint = "https://v6.ipinfo.io/json"
 const cloudflareIPv4ProbeEndpoint = "https://1.1.1.1/cdn-cgi/trace"
 const cloudflareIPv6ProbeEndpoint = "https://[2606:4700:4700::1111]/cdn-cgi/trace"
-const egressProbeTimeout = 15 * time.Second
+const egressProbeTimeout = 20 * time.Second
 const failureProbeCompletionGrace = 5 * time.Second
 const failureProbeTimeout = 20 * time.Second
 const failureProbeWaitTimeout = 5 * time.Second
@@ -84,6 +84,13 @@ type requestClient interface {
 }
 
 type FailureProber func(context.Context, uint64) (domain.ProbeResult, error)
+
+// StickyUUIDEnsurer lazily assigns and persists an IPv6 sticky UUID for an
+// account when a request reaches an ipv6_sticky node before backfill or cache
+// invalidation has populated Credential.StickyProxyUUID.
+type StickyUUIDEnsurer interface {
+	EnsureAccountStickyProxyUUID(ctx context.Context, accountID uint64) (string, error)
+}
 
 type failureProbeState struct {
 	running       bool
@@ -162,6 +169,8 @@ type Manager struct {
 	failureProbeMu         sync.Mutex
 	failureProber          FailureProber
 	failureProbes          map[uint64]failureProbeState
+	stickyMu               sync.RWMutex
+	stickyEnsurer          StickyUUIDEnsurer
 	lastClientCleanup      time.Time
 	clearanceLoads         singleflight.Group
 	clearanceConfig        ClearanceConfig
@@ -184,6 +193,7 @@ type clearanceState struct {
 	version            uint64
 	fingerprint        string
 	bindingFingerprint string
+	stickyUUID         string
 	lastUsedAt         time.Time
 }
 
@@ -211,6 +221,7 @@ type clientCacheKey struct {
 	scope           domain.Scope
 	fingerprint     string
 	accountIdentity string
+	stickyUUID      string
 }
 
 type cachedNodeSnapshot struct {
@@ -263,6 +274,21 @@ func (m *Manager) SetFailureProber(value FailureProber) {
 		clear(m.failureProbes)
 	}
 	m.failureProbeMu.Unlock()
+}
+
+// SetStickyUUIDEnsurer wires lazy persistence of per-account IPv6 sticky UUIDs
+// for requests routed through ipv6_sticky nodes.
+func (m *Manager) SetStickyUUIDEnsurer(value StickyUUIDEnsurer) {
+	m.stickyMu.Lock()
+	m.stickyEnsurer = value
+	m.stickyMu.Unlock()
+}
+
+func (m *Manager) stickyUUIDEnsurer() StickyUUIDEnsurer {
+	m.stickyMu.RLock()
+	ensurer := m.stickyEnsurer
+	m.stickyMu.RUnlock()
+	return ensurer
 }
 
 func (m *Manager) scheduleFailureProbe(node domain.Node) {
@@ -476,6 +502,8 @@ func (m *Manager) AcquireCredential(ctx context.Context, scope domain.Scope, cre
 		identity = "sso_" + security.HashToken(token)[:32]
 	}
 	ctx = WithAccountIdentity(ctx, identity)
+	ctx = WithAccountID(ctx, credential.ID)
+	ctx = WithStickyUUID(ctx, credential.StickyProxyUUID)
 	ctx = WithEgressNode(ctx, credential.EgressNodeID)
 	lease, _, err := m.acquire(ctx, scope, strconv.FormatUint(credential.ID, 10), true, credential.EncryptedCloudflareCookie, credential.EgressNodeID)
 	return lease, err
@@ -581,7 +609,12 @@ func (m *Manager) prepareEgressProbe(node domain.Node) (preparedEgressProbe, str
 		message := "未配置代理地址"
 		return target, "normalize_proxy", message, errors.New(message)
 	}
-	if strings.Contains(proxyURL, application.ProxyAccountPlaceholder) {
+	if node.EffectiveProxyMode() == domain.ProxyModeIPv6Sticky {
+		proxyURL, err = application.RenderIPv6StickyProxyURL(proxyURL, application.IPv6StickyProbeKey)
+		if err != nil {
+			return target, "render_proxy_identity", "IPv6 粘性代理配置无效", err
+		}
+	} else if strings.Contains(proxyURL, application.ProxyAccountPlaceholder) {
 		proxyURL, err = renderAccountProxyURL(proxyURL, "egress_probe")
 		if err != nil {
 			return target, "render_proxy_identity", "账号代理模板无效", err
@@ -1040,8 +1073,11 @@ func (m *Manager) fixedFallbackNode(ctx context.Context, scope domain.Scope, nod
 	if !selected.Enabled {
 		return domain.Node{}, fmt.Errorf("固定回退节点 %d 已禁用", nodeID)
 	}
-	if selected.ProxyPool {
+	switch selected.EffectiveProxyMode() {
+	case domain.ProxyModePool:
 		return domain.Node{}, fmt.Errorf("固定回退节点 %d 使用代理池模式", nodeID)
+	case domain.ProxyModeIPv6Sticky:
+		return domain.Node{}, fmt.Errorf("固定回退节点 %d 使用 IPv6 粘性代理模式", nodeID)
 	}
 	if strings.TrimSpace(selected.EncryptedProxyURL) == "" {
 		return domain.Node{}, fmt.Errorf("固定回退节点 %d 未配置代理地址", nodeID)
@@ -1073,6 +1109,7 @@ func fallbackError(primaryErr, fallbackErr error) error {
 type clientOptions struct {
 	buildEnvironmentProxy   bool
 	requireAccountIsolation bool
+	stickyUUID              string
 }
 
 func (m *Manager) leaseForNode(ctx context.Context, scope domain.Scope, affinity, encryptedCredentialCookies string, managedClearance bool, selected domain.Node) (*Lease, bool, error) {
@@ -1096,10 +1133,25 @@ func (m *Manager) leaseForNodeWithOptions(ctx context.Context, scope domain.Scop
 	if err != nil {
 		return nil, false, err
 	}
-	sticky := strings.Contains(proxyURL, application.ProxyAccountPlaceholder)
-	proxyPool := selected.ProxyPool || sticky
-	freshTunnel := selected.ProxyPool && !sticky
-	if sticky {
+	proxyMode := selected.EffectiveProxyMode()
+	ipv6Sticky := proxyMode == domain.ProxyModeIPv6Sticky
+	resinSticky := !ipv6Sticky && strings.Contains(proxyURL, application.ProxyAccountPlaceholder)
+	sticky := ipv6Sticky || resinSticky
+	proxyPool := proxyMode == domain.ProxyModePool || sticky
+	freshTunnel := proxyMode == domain.ProxyModePool && !sticky
+	resolvedStickyUUID := ""
+	if ipv6Sticky {
+		stickyKey, stickyErr := m.resolveIPv6StickyKey(ctx, affinity)
+		if stickyErr != nil {
+			return nil, false, stickyErr
+		}
+		resolvedStickyUUID = strings.ToLower(strings.TrimSpace(stickyKey))
+		proxyURL, err = application.RenderIPv6StickyProxyURL(proxyURL, resolvedStickyUUID)
+		if err != nil {
+			return nil, false, err
+		}
+		options.stickyUUID = resolvedStickyUUID
+	} else if resinSticky {
 		accountKey := accountFromContext(ctx)
 		if accountKey == "" && strings.TrimSpace(affinity) != "" {
 			accountKey = string(scope) + "_" + strings.TrimSpace(affinity)
@@ -1138,7 +1190,7 @@ func (m *Manager) leaseForNodeWithOptions(ctx context.Context, scope domain.Scop
 	// the FlareSolverr lifecycle so stale imported cookies cannot bypass refresh.
 	if managedClearance {
 		clearanceKey = clearanceCacheKey(selected.ID, proxyURL, sticky)
-		cookies, userAgent, err = m.ensureClearance(ctx, selected, proxyURL, cookies, userAgent, clearanceKey, !sticky)
+		cookies, userAgent, err = m.ensureClearance(ctx, selected, proxyURL, cookies, userAgent, clearanceKey, !sticky, resolvedStickyUUID)
 		if err != nil {
 			return nil, false, err
 		}
@@ -1233,6 +1285,53 @@ func normalizeProxyAccount(value string) string {
 	}
 	digest := sha256.Sum256([]byte(value))
 	return value[:95] + "_" + fmt.Sprintf("%x", digest[:16])
+}
+
+func (m *Manager) resolveIPv6StickyKey(ctx context.Context, affinity string) (string, error) {
+	if stickyUUID := stickyUUIDFromContext(ctx); stickyUUID != "" {
+		return application.ValidateIPv6StickyKey(stickyUUID)
+	}
+	if accountID := accountIDFromContext(ctx); accountID != 0 {
+		if ensurer := m.stickyUUIDEnsurer(); ensurer != nil {
+			ensured, err := ensurer.EnsureAccountStickyProxyUUID(ctx, accountID)
+			if err != nil {
+				return "", fmt.Errorf("分配账号粘性代理 UUID: %w", err)
+			}
+			if strings.TrimSpace(ensured) != "" {
+				return application.ValidateIPv6StickyKey(ensured)
+			}
+		}
+		if fallback := normalizeIPv6StickyFallbackKey(accountFromContext(ctx)); fallback != "" {
+			return fallback, nil
+		}
+		return "acc-" + strconv.FormatUint(accountID, 10), nil
+	}
+	if identity := normalizeIPv6StickyFallbackKey(accountFromContext(ctx)); identity != "" {
+		return identity, nil
+	}
+	trimmedAffinity := strings.TrimSpace(affinity)
+	if trimmedAffinity == "" || strings.EqualFold(trimmedAffinity, application.IPv6StickyBootstrapKey) {
+		return application.IPv6StickyBootstrapKey, nil
+	}
+	if fallback := normalizeIPv6StickyFallbackKey(trimmedAffinity); fallback != "" {
+		return fallback, nil
+	}
+	return application.IPv6StickyBootstrapKey, nil
+}
+
+func normalizeIPv6StickyFallbackKey(value string) string {
+	normalized := strings.ToLower(normalizeProxyAccount(value))
+	if normalized == "" {
+		return ""
+	}
+	if len(normalized) > 64 {
+		digest := sha256.Sum256([]byte(normalized))
+		normalized = normalized[:47] + "_" + fmt.Sprintf("%x", digest[:8])
+	}
+	if normalized == "default" {
+		return "acct-default"
+	}
+	return normalized
 }
 
 func (m *Manager) listNodes(ctx context.Context, scope domain.Scope, now time.Time) ([]domain.Node, error) {
@@ -1399,8 +1498,8 @@ func (m *Manager) clientForWithOptions(id uint64, scope domain.Scope, proxyURL, 
 				keyAccountIdentity = "shared"
 			}
 		}
-		key := clientCacheKey{nodeID: id, scope: cacheScope, fingerprint: fingerprint, accountIdentity: keyAccountIdentity}
-		loadKey := strconv.FormatUint(key.nodeID, 10) + "\x00" + string(key.scope) + "\x00" + key.fingerprint + "\x00" + key.accountIdentity
+		key := clientCacheKey{nodeID: id, scope: cacheScope, fingerprint: fingerprint, accountIdentity: keyAccountIdentity, stickyUUID: options.stickyUUID}
+		loadKey := strconv.FormatUint(key.nodeID, 10) + "\x00" + string(key.scope) + "\x00" + key.fingerprint + "\x00" + key.accountIdentity + "\x00" + key.stickyUUID
 		now := time.Now().UTC()
 		m.clientMu.RLock()
 		cached, cachedOK := m.clients[key]
@@ -1761,7 +1860,7 @@ func (m *Manager) clearanceMode() string {
 	return m.clearanceConfig.Mode
 }
 
-func (m *Manager) ensureClearance(ctx context.Context, node domain.Node, proxyURL, existingCookies, existingUserAgent, key string, persist bool) (string, string, error) {
+func (m *Manager) ensureClearance(ctx context.Context, node domain.Node, proxyURL, existingCookies, existingUserAgent, key string, persist bool, stickyUUID string) (string, string, error) {
 	m.clearanceMu.Lock()
 	cfg := m.clearanceConfig
 	version := m.clearanceVersion
@@ -1832,7 +1931,7 @@ func (m *Manager) ensureClearance(ctx context.Context, node domain.Node, proxyUR
 	m.clearanceMu.Unlock()
 
 	result, err, _ := m.clearanceLoads.Do(key, func() (any, error) {
-		return m.refreshNode(ctx, node, proxyURL, key, persist, forceRefresh, !fallbackAllowed, refreshAfter)
+		return m.refreshNode(ctx, node, proxyURL, key, persist, forceRefresh, !fallbackAllowed, refreshAfter, stickyUUID)
 	})
 	if err != nil {
 		if fallbackAllowed {
@@ -1844,7 +1943,7 @@ func (m *Manager) ensureClearance(ctx context.Context, node domain.Node, proxyUR
 	return solution.Cookies, solution.UserAgent, nil
 }
 
-func (m *Manager) refreshNode(ctx context.Context, node domain.Node, proxyURL, key string, persist, force, waitForPeer bool, refreshAfter time.Time) (clearanceSolution, error) {
+func (m *Manager) refreshNode(ctx context.Context, node domain.Node, proxyURL, key string, persist, force, waitForPeer bool, refreshAfter time.Time, stickyUUID string) (clearanceSolution, error) {
 	m.clearanceMu.Lock()
 	cfg := m.clearanceConfig
 	solveVersion := m.clearanceVersion
@@ -1869,13 +1968,13 @@ func (m *Manager) refreshNode(ctx context.Context, node domain.Node, proxyURL, k
 		if !acquired {
 			if !force {
 				if solution, refreshedAt, ok := m.loadPersistedClearance(ctx, node.ID, fingerprint, bindingFingerprint, interval); ok {
-					m.cacheClearance(key, solution, refreshedAt, solveVersion, fingerprint, bindingFingerprint, interval)
+					m.cacheClearance(key, solution, refreshedAt, solveVersion, fingerprint, bindingFingerprint, interval, stickyUUID)
 					return solution, nil
 				}
 			}
 			if waitForPeer {
 				if solution, refreshedAt, ok := m.waitPersistedClearance(ctx, node.ID, fingerprint, bindingFingerprint, interval, timeout, refreshAfter); ok {
-					m.cacheClearance(key, solution, refreshedAt, solveVersion, fingerprint, bindingFingerprint, interval)
+					m.cacheClearance(key, solution, refreshedAt, solveVersion, fingerprint, bindingFingerprint, interval, stickyUUID)
 					return solution, nil
 				}
 			}
@@ -1888,7 +1987,7 @@ func (m *Manager) refreshNode(ctx context.Context, node domain.Node, proxyURL, k
 			// instead of performing a duplicate browser solve. A force refresh with
 			// no newer persisted generation must still reach the solver.
 			if !force || (!refreshAfter.IsZero() && refreshedAt.After(refreshAfter)) {
-				m.cacheClearance(key, solution, refreshedAt, solveVersion, fingerprint, bindingFingerprint, interval)
+				m.cacheClearance(key, solution, refreshedAt, solveVersion, fingerprint, bindingFingerprint, interval, stickyUUID)
 				return solution, nil
 			}
 		}
@@ -1927,7 +2026,7 @@ func (m *Manager) refreshNode(ctx context.Context, node domain.Node, proxyURL, k
 		}
 		m.invalidateNodes(node.Scope)
 	}
-	m.cacheClearance(key, solution, now, solveVersion, fingerprint, bindingFingerprint, interval)
+	m.cacheClearance(key, solution, now, solveVersion, fingerprint, bindingFingerprint, interval, stickyUUID)
 	return solution, nil
 }
 
@@ -1968,7 +2067,7 @@ func (m *Manager) loadPersistedClearance(ctx context.Context, nodeID uint64, fin
 	return clearanceSolution{Cookies: cookies, UserAgent: userAgent}, *latest.ClearanceRefreshedAt, true
 }
 
-func (m *Manager) cacheClearance(key string, solution clearanceSolution, refreshedAt time.Time, version uint64, fingerprint, bindingFingerprint string, interval time.Duration) {
+func (m *Manager) cacheClearance(key string, solution clearanceSolution, refreshedAt time.Time, version uint64, fingerprint, bindingFingerprint string, interval time.Duration, stickyUUID string) {
 	m.clearanceMu.Lock()
 	now := time.Now().UTC()
 	m.cleanupClearanceCacheLocked(now, interval)
@@ -1977,7 +2076,8 @@ func (m *Manager) cacheClearance(key string, solution clearanceSolution, refresh
 	}
 	m.clearances[key] = clearanceState{
 		cookies: solution.Cookies, userAgent: solution.UserAgent, refreshedAt: refreshedAt,
-		used: true, version: version, fingerprint: fingerprint, bindingFingerprint: bindingFingerprint, lastUsedAt: now,
+		used: true, version: version, fingerprint: fingerprint, bindingFingerprint: bindingFingerprint,
+		stickyUUID: strings.ToLower(strings.TrimSpace(stickyUUID)), lastUsedAt: now,
 	}
 	m.clearanceMu.Unlock()
 }
@@ -2070,7 +2170,7 @@ func (m *Manager) recordClearanceError(ctx context.Context, node domain.Node, pe
 func (m *Manager) RefreshClearance(ctx context.Context, nodeID uint64) error {
 	if nodeID == 0 {
 		_, err, _ := m.clearanceLoads.Do("direct", func() (any, error) {
-			return m.refreshNode(ctx, domain.Node{Name: "direct", Scope: domain.ScopeWeb, Enabled: true}, "", "direct", false, true, true, time.Time{})
+			return m.refreshNode(ctx, domain.Node{Name: "direct", Scope: domain.ScopeWeb, Enabled: true}, "", "direct", false, true, true, time.Time{}, "")
 		})
 		return err
 	}
@@ -2085,7 +2185,7 @@ func (m *Manager) RefreshClearance(ctx context.Context, nodeID uint64) error {
 	if err != nil {
 		return err
 	}
-	if strings.Contains(proxyURL, application.ProxyAccountPlaceholder) {
+	if node.EffectiveProxyMode() == domain.ProxyModeIPv6Sticky || strings.Contains(proxyURL, application.ProxyAccountPlaceholder) {
 		return fmt.Errorf("出口节点 %q 使用账号粘性代理，将在账号请求时按租约自动刷新 Clearance", node.Name)
 	}
 	proxyURL, err = application.NormalizeProxyURL(proxyURL)
@@ -2094,7 +2194,7 @@ func (m *Manager) RefreshClearance(ctx context.Context, nodeID uint64) error {
 	}
 	key := clearanceCacheKey(node.ID, proxyURL, false)
 	_, err, _ = m.clearanceLoads.Do(key, func() (any, error) {
-		return m.refreshNode(ctx, node, proxyURL, key, true, true, true, time.Time{})
+		return m.refreshNode(ctx, node, proxyURL, key, true, true, true, time.Time{}, "")
 	})
 	return err
 }
@@ -2205,6 +2305,40 @@ func (m *Manager) invalidateClearanceKey(key string, client requestClient) {
 	}
 }
 
+// EvictStickyUUIDs closes and removes cached egress clients and browser
+// clearances associated with one or more rotated IPv6 sticky UUIDs.
+func (m *Manager) EvictStickyUUIDs(uuids ...string) {
+	if m == nil || len(uuids) == 0 {
+		return
+	}
+	targets := make(map[string]struct{}, len(uuids))
+	for _, raw := range uuids {
+		if normalized := strings.ToLower(strings.TrimSpace(raw)); normalized != "" {
+			targets[normalized] = struct{}{}
+		}
+	}
+	if len(targets) == 0 {
+		return
+	}
+	m.clearanceMu.Lock()
+	for key, state := range m.clearances {
+		if _, match := targets[state.stickyUUID]; match {
+			delete(m.clearances, key)
+		}
+	}
+	m.clearanceMu.Unlock()
+
+	m.clientMu.Lock()
+	var stale []requestClient
+	for key, cached := range m.clients {
+		if _, match := targets[key.stickyUUID]; match {
+			stale = append(stale, m.evictClientLocked(key, cached))
+		}
+	}
+	m.clientMu.Unlock()
+	closeRequestClients(stale)
+}
+
 func (m *Manager) RefreshDueClearances(ctx context.Context, force bool) error {
 	m.clearanceMu.Lock()
 	cfg := m.clearanceConfig
@@ -2232,9 +2366,9 @@ func (m *Manager) RefreshDueClearances(ctx context.Context, force bool) error {
 			refreshErrors = append(refreshErrors, decryptErr)
 			continue
 		}
-		if strings.Contains(proxyURL, application.ProxyAccountPlaceholder) {
-			// Resin clearance is account/IP bound and has no safe node-wide value
-			// for a background task to solve or persist.
+		if node.EffectiveProxyMode() == domain.ProxyModeIPv6Sticky || strings.Contains(proxyURL, application.ProxyAccountPlaceholder) {
+			// Account-sticky clearance (Resin or IPv6 sticky) is account/IP bound
+			// and has no safe node-wide value for a background task to solve or persist.
 			continue
 		}
 		proxyURL, normalizeErr := application.NormalizeProxyURL(proxyURL)
@@ -2258,7 +2392,7 @@ func (m *Manager) RefreshDueClearances(ctx context.Context, force bool) error {
 			refreshAfter = state.refreshedAt
 		}
 		_, refreshErr, _ := m.clearanceLoads.Do(key, func() (any, error) {
-			return m.refreshNode(ctx, node, proxyURL, key, true, refreshForce, false, refreshAfter)
+			return m.refreshNode(ctx, node, proxyURL, key, true, refreshForce, false, refreshAfter, "")
 		})
 		if refreshErr != nil {
 			refreshErrors = append(refreshErrors, refreshErr)
@@ -2267,7 +2401,7 @@ func (m *Manager) RefreshDueClearances(ctx context.Context, force bool) error {
 	shouldUseDirect := direct.used || force && webNodeCount == 0
 	if shouldUseDirect && (force || direct.invalid || direct.userAgent == "" || direct.version != version || now.Sub(direct.refreshedAt) >= interval) {
 		_, err, _ := m.clearanceLoads.Do("direct", func() (any, error) {
-			return m.refreshNode(ctx, domain.Node{Name: "direct", Scope: domain.ScopeWeb, Enabled: true}, "", "direct", false, force, false, time.Time{})
+			return m.refreshNode(ctx, domain.Node{Name: "direct", Scope: domain.ScopeWeb, Enabled: true}, "", "direct", false, force, false, time.Time{}, "")
 		})
 		if err != nil {
 			refreshErrors = append(refreshErrors, err)
@@ -2285,6 +2419,9 @@ func allEgressScopes() []domain.Scope {
 }
 
 func (m *Manager) isStickyProxyNode(value domain.Node) bool {
+	if value.EffectiveProxyMode() == domain.ProxyModeIPv6Sticky {
+		return true
+	}
 	if m == nil || m.cipher == nil || strings.TrimSpace(value.EncryptedProxyURL) == "" {
 		return false
 	}
@@ -2293,7 +2430,7 @@ func (m *Manager) isStickyProxyNode(value domain.Node) bool {
 }
 
 func (m *Manager) isProxyPoolNode(value domain.Node) bool {
-	return value.ProxyPool || m.isStickyProxyNode(value)
+	return value.EffectiveProxyMode() == domain.ProxyModePool || m.isStickyProxyNode(value)
 }
 
 func (m *Manager) invalidateClientLocked(nodeID uint64) []requestClient {

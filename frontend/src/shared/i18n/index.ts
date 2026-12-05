@@ -2140,7 +2140,7 @@ Object.assign(resources.en.translation.models as unknown as Record<string, strin
 Object.assign(resources["zh-CN"].translation.settings.egress as unknown as Record<string, string>, {
   description: "节点按 Grok Build、Grok Web、Grok Console、Web 资源和 Console 资源独立管理代理与健康状态。Console 资源节点仅使用代理与 User-Agent，不发送账号或 Cloudflare Cookie。代理地址和 Cookie 仅写入。",
   dialogDescription: "配置节点作用域、代理地址和浏览器身份；Console 资源节点用于匿名媒体下载，不使用 Clearance Cookie。",
-  proxyProtocols: "支持 HTTP、HTTPS、SOCKS4/4A、SOCKS5/5H、Trojan、VLESS、Shadowsocks 和 VMess。\n隧道协议支持 TCP、WebSocket 与 TLS；Resin 可在用户名中使用 {account}。",
+  proxyProtocols: "支持 HTTP、HTTPS、SOCKS4/4A、SOCKS5/5H、Trojan、VLESS、Shadowsocks 和 VMess。\n隧道协议支持 TCP、WebSocket 与 TLS；Resin 可在用户名中使用 {account}；IPv6 粘性模式仅支持带账号密码的 SOCKS5/5H（ipv6-subnet-proxy）。",
   scopeConsoleAsset: "Grok Console（仅资源）",
   health: "请求健康",
   healthHelp: "由真实 Grok 请求的成功、连接失败和反爬拒绝累计得出，与连通探测独立。",
@@ -2153,7 +2153,7 @@ Object.assign(resources["zh-CN"].translation.settings.egress as unknown as Recor
 Object.assign(resources.en.translation.settings.egress as unknown as Record<string, string>, {
   description: "Nodes manage proxy and health independently for Grok Build, Grok Web, Grok Console, Web assets, and Console assets. Console asset nodes use only the proxy and User-Agent and never send account or Cloudflare cookies. Proxy URLs and cookies are write-only.",
   dialogDescription: "Configure the node scope, proxy address, and browser identity. Console asset nodes are for anonymous media downloads and do not use clearance cookies.",
-  proxyProtocols: "Supports HTTP, HTTPS, SOCKS4/4A, SOCKS5/5H, Trojan, VLESS, Shadowsocks, and VMess.\nTunnel protocols support TCP, WebSocket, and TLS; Resin users can put {account} in the username.",
+  proxyProtocols: "Supports HTTP, HTTPS, SOCKS4/4A, SOCKS5/5H, Trojan, VLESS, Shadowsocks, and VMess.\nTunnel protocols support TCP, WebSocket, and TLS; Resin users can put {account} in the username; IPv6 sticky mode requires SOCKS5/5H with credentials (ipv6-subnet-proxy).",
   scopeConsoleAsset: "Grok Console (assets only)",
   accounts: "Bound", health: "Request health", healthHelp: "Accumulated from real Grok request successes, transport failures, and anti-bot rejections; independent of the connectivity probe.",
   addManually: "Form entry",
@@ -2376,6 +2376,84 @@ Object.assign(resources["zh-CN"].translation.settings.web as unknown as Record<s
 Object.assign(resources.en.translation.settings.web as unknown as Record<string, string>, {
   clearanceModeHelp: "Maintain Clearance manually, refresh it proactively with FlareSolverr, or solve on demand only after an explicit upstream rejection.",
   clearanceOnDemand: "On demand",
+});
+Object.assign(resources["zh-CN"].translation.settings.egress as unknown as Record<string, string>, {
+  proxyMode: "代理模式",
+  proxyModeStandard: "标准代理",
+  proxyModePool: "代理池",
+  proxyModeIPv6Sticky: "IPv6 粘性",
+  proxyModePoolShort: "代理池",
+  proxyModeIPv6StickyShort: "IPv6 粘性",
+  proxyModeStandardHelp: "固定出口代理。单次连接失败会按健康策略进入冷却；Resin 用户名中仍支持 {account} 模板。",
+  proxyModePoolHelp: "共享轮换代理池。单次连接失败不会使整个出口节点进入冷却。",
+  proxyModeIPv6StickyHelp: "适配 ipv6-subnet-proxy 的 SOCKS5 粘性模式。启用后会自动为号池中所有账号绑定唯一 UUID，并按 <base>-sticky-<uuid> 路由以固定每个账号的 IPv6 出口地址。",
+  ipv6StickyProxyRequired: "IPv6 粘性模式需要配置 SOCKS5/5H 代理地址或选择已保存的代理地址。",
+  proxyPoolProxyRequired: "代理池模式需要配置代理地址或选择已保存的代理地址。",
+  invalidIPv6StickyProxy: "请输入带用户名和密码的 socks5:// 或 socks5h:// 代理地址（例如 socks5://user-sticky:pass@host:1080），不支持 {account} 占位符。",
+  savedWithStickyBackfill: "代理节点已保存，已为 {{count}} 个账号自动绑定 IPv6 粘性 UUID",
+  batchEnabledWithStickyBackfill: "已启用 {{updated}} 个代理节点，并为 {{count}} 个账号自动绑定 IPv6 粘性 UUID",
+});
+Object.assign(resources.en.translation.settings.egress as unknown as Record<string, string>, {
+  proxyMode: "Proxy mode",
+  proxyModeStandard: "Standard",
+  proxyModePool: "Proxy pool",
+  proxyModeIPv6Sticky: "IPv6 sticky",
+  proxyModePoolShort: "Pool",
+  proxyModeIPv6StickyShort: "IPv6 sticky",
+  proxyModeStandardHelp: "Static egress proxy. Connection failures apply standard node cooldown; Resin {account} username templates remain supported.",
+  proxyModePoolHelp: "Shared rotating proxy pool. A single connection failure does not put the entire egress node into cooldown.",
+  proxyModeIPv6StickyHelp: "SOCKS5 sticky mode for ipv6-subnet-proxy. Enabling automatically binds a unique UUID to every account in the pool and routes each account as <base>-sticky-<uuid> to pin its IPv6 exit address.",
+  ipv6StickyProxyRequired: "IPv6 sticky mode requires a SOCKS5/5H proxy URL or a saved proxy profile.",
+  proxyPoolProxyRequired: "Proxy pool mode requires a proxy URL or a saved proxy profile.",
+  invalidIPv6StickyProxy: "Enter a socks5:// or socks5h:// proxy URL with username and password (e.g. socks5://user-sticky:pass@host:1080); {account} placeholders are not supported here.",
+  savedWithStickyBackfill: "Proxy node saved; auto-bound IPv6 sticky UUIDs for {{count}} accounts",
+  batchEnabledWithStickyBackfill: "Enabled {{updated}} proxy nodes and auto-bound IPv6 sticky UUIDs for {{count}} accounts",
+});
+Object.assign(resources["zh-CN"].translation.accounts as unknown as Record<string, string>, {
+  stickyUuid: "IPv6 粘性代理 UUID",
+  stickyUuidHelp: "在 IPv6 粘性代理模式下用于固定该账号的出口 IPv6 地址。重新生成会为该账号切换到新的 IPv6 出口。",
+  stickyUuidTooltip: "IPv6 粘性 UUID：{{uuid}}",
+  stickyUuidUnassigned: "未绑定",
+  copyStickyUuid: "复制粘性 UUID",
+  assignStickyUuid: "生成 UUID",
+  rotateStickyUuid: "轮换 UUID",
+  stickyUuidRotated: "已重新生成该账号的 IPv6 粘性 UUID",
+  batchRotateStickyUuid: "轮换粘性 UUID",
+  batchRotateStickyUuidDescription: "为所选账号重新生成 IPv6 粘性 UUID，并清理旧连接池，使后续请求切换到新的 IPv6 出口地址。",
+  batchStickyUuidRotated: "已为 {{count}} 个账号轮换 IPv6 粘性 UUID",
+});
+Object.assign(resources.en.translation.accounts as unknown as Record<string, string>, {
+  stickyUuid: "IPv6 sticky proxy UUID",
+  stickyUuidHelp: "Pins this account's IPv6 exit address when using IPv6 sticky proxy mode. Rotating assigns a new UUID and fresh IPv6 exit.",
+  stickyUuidTooltip: "IPv6 sticky UUID: {{uuid}}",
+  stickyUuidUnassigned: "Not assigned",
+  copyStickyUuid: "Copy sticky UUID",
+  assignStickyUuid: "Generate UUID",
+  rotateStickyUuid: "Rotate UUID",
+  stickyUuidRotated: "Rotated account IPv6 sticky UUID",
+  batchRotateStickyUuid: "Rotate sticky UUID",
+  batchRotateStickyUuidDescription: "Generate fresh IPv6 sticky UUIDs for the selected accounts and evict cached connections so subsequent requests pin new IPv6 exit addresses.",
+  batchStickyUuidRotated: "Rotated IPv6 sticky UUIDs for {{count}} accounts",
+});
+Object.assign(resources["zh-CN"].translation.qualityGuard as unknown as Record<string, string>, {
+  nodeEnabledWithStickyBackfill: "节点已启用，已为 {{count}} 个账号自动绑定 IPv6 粘性 UUID",
+  nodesEnabledWithStickyBackfill: "所选节点已启用，已为 {{count}} 个账号自动绑定 IPv6 粘性 UUID",
+});
+Object.assign(resources.en.translation.qualityGuard as unknown as Record<string, string>, {
+  nodeEnabledWithStickyBackfill: "Node enabled; auto-bound IPv6 sticky UUIDs for {{count}} accounts",
+  nodesEnabledWithStickyBackfill: "Selected nodes enabled; auto-bound IPv6 sticky UUIDs for {{count}} accounts",
+});
+Object.assign(resources["zh-CN"].translation.apiErrors as unknown as Record<string, string>, {
+  invalidIPv6StickyProxy: "IPv6 粘性代理地址无效，请使用包含用户名和密码的 socks5:// 或 socks5h:// 地址",
+  stickyUuidRotateFailed: "轮换账号 IPv6 粘性 UUID 失败",
+  invalidProvider: "账号池类型无效",
+  accountPoolMismatch: "所选账号不属于当前账号池",
+});
+Object.assign(resources.en.translation.apiErrors as unknown as Record<string, string>, {
+  invalidIPv6StickyProxy: "Invalid IPv6 sticky proxy URL. Use a socks5:// or socks5h:// address with username and password.",
+  stickyUuidRotateFailed: "Failed to rotate account IPv6 sticky UUID",
+  invalidProvider: "Invalid account provider",
+  accountPoolMismatch: "Selected accounts do not belong to the current pool",
 });
 function readStoredLanguage(): string | null {
   if (typeof window === "undefined") return null;

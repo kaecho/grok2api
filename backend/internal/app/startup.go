@@ -344,6 +344,14 @@ func (a *Application) reconcileStartup(ctx context.Context) {
 		a.logger.Warn("credential_startup_recovery_incomplete", "error", err, "found", report.CriticalFound, "refreshed", report.Refreshed, "failed", report.Failed)
 		a.startup.recordError(err)
 	}
+	if a.egressOps != nil {
+		if backfilled, stickyErr := a.egressOps.EnsureStickyUUIDsIfActive(recoveryCtx); stickyErr != nil && ctx.Err() == nil {
+			a.logger.Warn("sticky_proxy_uuid_startup_backfill_failed", "error", stickyErr)
+			a.startup.recordError(stickyErr)
+		} else if backfilled > 0 {
+			a.logger.Info("sticky_proxy_uuid_startup_backfilled", "count", backfilled)
+		}
+	}
 	a.startup.setPhase("running")
 	a.logger.Info("startup_reconciliation_completed", "credentials_backfilled", report.SchedulesBackfilled, "critical_found", report.CriticalFound, "credentials_refreshed", report.Refreshed, "credentials_failed", report.Failed)
 }

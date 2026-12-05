@@ -526,6 +526,8 @@ export function validSubscriptionProxyURL(value: string): boolean {
   return !value.includes("{account}") && validProxyURL(value);
 }
 
+export { normalizeIPv6StickyBaseUsername, validIPv6StickyProxyURL } from "@/features/settings/egress-proxy-mode";
+
 function internalSignerHostname(value: string): boolean {
   const host = value.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
   if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) return true;

@@ -128,7 +128,18 @@ func (r *EgressRepository) CreateEgressNode(ctx context.Context, value egress.No
 		if err := materializeEgressProxyProfile(tx, &row); err != nil {
 			return err
 		}
-		return tx.Create(&row).Error
+		if err := tx.Create(&row).Error; err != nil {
+			return err
+		}
+		// GORM omits zero-valued bool fields that carry default:true on INSERT;
+		// explicitly persist disabled nodes inside the same transaction.
+		if !value.Enabled {
+			if err := tx.Model(&egressNodeModel{}).Where("id = ?", row.ID).Update("enabled", false).Error; err != nil {
+				return err
+			}
+			row.Enabled = false
+		}
+		return nil
 	})
 	if err != nil {
 		return egress.Node{}, mapError(err)
@@ -466,7 +477,7 @@ func (r *EgressRepository) UpsertEgressNodesFromSource(ctx context.Context, sour
 			if err := tx.Clauses(clause.OnConflict{
 				Columns: []clause.Column{{Name: "source_id"}, {Name: "source_key"}},
 				DoUpdates: clause.Assignments(map[string]any{
-					"name": row.Name, "scope": row.Scope, "enabled": row.Enabled, "proxy_pool": row.ProxyPool,
+					"name": row.Name, "scope": row.Scope, "enabled": row.Enabled, "proxy_mode": row.ProxyMode, "proxy_pool": row.ProxyPool,
 					"account_capacity": row.AccountCapacity, "encrypted_proxy_url": row.EncryptedProxyURL,
 					"updated_at": time.Now().UTC(),
 				}),
@@ -607,7 +618,7 @@ func validateLockedEgressFallbackNodes(tx *gorm.DB, config egressOperationsConfi
 			continue
 		}
 		node, exists := byID[fallback.nodeID]
-		if !exists || !node.Enabled || node.ProxyPool || node.EncryptedProxyURL == "" || !egress.SupportsScope(egress.Scope(node.Scope), fallback.scope) {
+		if !exists || !node.Enabled || node.ProxyPool || egress.ProxyMode(node.ProxyMode).Normalized() != egress.ProxyModeStandard || node.EncryptedProxyURL == "" || !egress.SupportsScope(egress.Scope(node.Scope), fallback.scope) {
 			return repository.ErrEgressFallbackInUse
 		}
 	}
@@ -757,7 +768,7 @@ func clearInvalidEgressFallbackNodeReferences(tx *gorm.DB) error {
 		}
 		var node egressNodeModel
 		err := tx.First(&node, fallback.nodeID).Error
-		valid := err == nil && node.Enabled && !node.ProxyPool && node.EncryptedProxyURL != "" && egress.SupportsScope(egress.Scope(node.Scope), fallback.scope)
+		valid := err == nil && node.Enabled && !node.ProxyPool && egress.ProxyMode(node.ProxyMode).Normalized() == egress.ProxyModeStandard && node.EncryptedProxyURL != "" && egress.SupportsScope(egress.Scope(node.Scope), fallback.scope)
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
@@ -833,9 +844,29 @@ func (r *EgressRepository) assignedAccountCountsForNodes(ctx context.Context, no
 	return result, nil
 }
 
+// HasEnabledIPv6StickyNode reports whether at least one enabled egress node
+// is configured in ipv6_sticky mode.
+func (r *EgressRepository) HasEnabledIPv6StickyNode(ctx context.Context) (bool, error) {
+	return hasEnabledIPv6StickyNode(r.db.db.WithContext(ctx))
+}
+
+func hasEnabledIPv6StickyNode(db *gorm.DB) (bool, error) {
+	var count int64
+	if err := db.Model(&egressNodeModel{}).
+		Where("proxy_mode = ? AND enabled = ?", string(egress.ProxyModeIPv6Sticky), true).
+		Limit(1).Count(&count).Error; err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
 func toEgressDomain(row egressNodeModel) egress.Node {
+	proxyMode := egress.ProxyMode(row.ProxyMode).Normalized()
+	if proxyMode == egress.ProxyModeStandard && row.ProxyPool {
+		proxyMode = egress.ProxyModePool
+	}
 	return egress.Node{
-		ID: row.ID, Name: row.Name, Scope: egress.Scope(row.Scope), Enabled: row.Enabled, ProxyPool: row.ProxyPool,
+		ID: row.ID, Name: row.Name, Scope: egress.Scope(row.Scope), Enabled: row.Enabled, ProxyMode: proxyMode, ProxyPool: proxyMode == egress.ProxyModePool,
 		SourceID: valueEgressNodeID(row.SourceID), SourceKey: row.SourceKey, AccountCapacity: row.AccountCapacity,
 		ProxyProfileID:    valueEgressNodeID(row.ProxyProfileID),
 		EncryptedProxyURL: row.EncryptedProxyURL, UserAgent: row.UserAgent, EncryptedCloudflareCookie: row.EncryptedCloudflareCookie,
@@ -859,8 +890,17 @@ func fromEgressDomain(value egress.Node) egressNodeModel {
 	if !probeStatus.IsValid() {
 		probeStatus = egress.ProbeStatusUnknown
 	}
+	proxyMode := value.ProxyMode.Normalized()
+	proxyPool := value.ProxyPool
+	if proxyMode == egress.ProxyModePool {
+		proxyPool = true
+	} else if proxyMode == egress.ProxyModeIPv6Sticky {
+		proxyPool = false
+	} else if proxyPool {
+		proxyMode = egress.ProxyModePool
+	}
 	return egressNodeModel{
-		ID: value.ID, Name: value.Name, Scope: string(value.Scope), Enabled: value.Enabled, ProxyPool: value.ProxyPool,
+		ID: value.ID, Name: value.Name, Scope: string(value.Scope), Enabled: value.Enabled, ProxyMode: string(proxyMode), ProxyPool: proxyPool,
 		SourceID: egressNodeID(value.SourceID), SourceKey: value.SourceKey, AccountCapacity: value.AccountCapacity,
 		ProxyProfileID:    egressNodeID(value.ProxyProfileID),
 		EncryptedProxyURL: value.EncryptedProxyURL, UserAgent: value.UserAgent, EncryptedCloudflareCookie: value.EncryptedCloudflareCookie,

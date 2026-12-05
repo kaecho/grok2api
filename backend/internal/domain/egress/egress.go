@@ -10,6 +10,31 @@ const (
 	ModePool   Mode = "pool"
 )
 
+// ProxyMode controls how an egress node routes outbound connections.
+type ProxyMode string
+
+const (
+	ProxyModeStandard   ProxyMode = "standard"
+	ProxyModePool       ProxyMode = "proxy_pool"
+	ProxyModeIPv6Sticky ProxyMode = "ipv6_sticky"
+)
+
+func (value ProxyMode) IsValid() bool {
+	switch value {
+	case ProxyModeStandard, ProxyModePool, ProxyModeIPv6Sticky:
+		return true
+	default:
+		return false
+	}
+}
+
+func (value ProxyMode) Normalized() ProxyMode {
+	if value == "" {
+		return ProxyModeStandard
+	}
+	return value
+}
+
 const LastErrorTransport = "transport error"
 
 type Scope string
@@ -27,6 +52,7 @@ type Node struct {
 	Name                        string
 	Scope                       Scope
 	Enabled                     bool
+	ProxyMode                   ProxyMode
 	ProxyPool                   bool
 	SourceID                    uint64
 	SourceKey                   string
@@ -64,6 +90,7 @@ type PublicNode struct {
 	ProxyConfigured      bool
 	ProxyDisplay         string
 	ProxyFingerprint     string
+	ProxyMode            ProxyMode
 	ProxyPool            bool
 	SourceID             uint64
 	AccountCapacity      int
@@ -275,6 +302,16 @@ func (value OperationsConfig) FallbackFor(scope Scope) FallbackConfig {
 		fallback.NodeID = 0
 	}
 	return fallback
+}
+
+// EffectiveProxyMode returns the canonical proxy mode for a node, mapping
+// legacy proxy_pool=true rows whose proxy_mode is unset to ProxyModePool.
+func (n Node) EffectiveProxyMode() ProxyMode {
+	mode := n.ProxyMode.Normalized()
+	if mode == ProxyModeStandard && n.ProxyPool {
+		return ProxyModePool
+	}
+	return mode
 }
 
 // SupportsScope reports whether a node can serve requests for the supplied

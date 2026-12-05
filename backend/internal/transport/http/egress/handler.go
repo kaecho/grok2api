@@ -681,6 +681,7 @@ type nodeRequest struct {
 	Scope             string  `json:"scope"`
 	Enabled           bool    `json:"enabled"`
 	ProxyPool         *bool   `json:"proxyPool"`
+	ProxyMode         *string `json:"proxyMode"`
 	AccountCapacity   *int    `json:"accountCapacity"`
 	ProxyURL          *string `json:"proxyURL"`
 	ProxyProfileID    *uint64 `json:"proxyProfileId,string"`
@@ -699,6 +700,8 @@ type nodeResponse struct {
 	ProxyDisplay         string              `json:"proxyDisplay,omitempty"`
 	ProxyFingerprint     string              `json:"proxyFingerprint,omitempty"`
 	ProxyPool            bool                `json:"proxyPool"`
+	ProxyMode            string              `json:"proxyMode"`
+	BackfilledUUIDs      int64               `json:"backfilledUuids,omitempty"`
 	SourceID             uint64              `json:"sourceId,omitempty,string"`
 	ProxyProfileID       uint64              `json:"proxyProfileId,omitempty,string"`
 	ProxyProfileName     string              `json:"proxyProfileName,omitempty"`
@@ -799,12 +802,16 @@ func (h *Handler) updateMany(c *gin.Context) {
 		response.Error(c, http.StatusBadRequest, "invalidId", "代理节点 ID 无效")
 		return
 	}
-	updated, err := h.service.UpdateManyEnabled(c.Request.Context(), ids, *request.Enabled)
+	updated, backfilled, err := h.service.UpdateManyEnabledWithBackfill(c.Request.Context(), ids, *request.Enabled)
 	if err != nil {
 		h.writeError(c, err)
 		return
 	}
-	response.Success(c, http.StatusOK, gin.H{"updated": updated})
+	payload := gin.H{"updated": updated}
+	if backfilled > 0 {
+		payload["backfilledUuids"] = backfilled
+	}
+	response.Success(c, http.StatusOK, payload)
 }
 
 func (h *Handler) deleteMany(c *gin.Context) {
@@ -873,8 +880,17 @@ func (h *Handler) unassignAccounts(c *gin.Context) {
 }
 
 func (value nodeRequest) input() egressapp.Input {
+	var proxyMode *egressdomain.ProxyMode
+	if value.ProxyMode != nil {
+		trimmed := strings.TrimSpace(*value.ProxyMode)
+		if trimmed != "" {
+			parsed := egressdomain.ProxyMode(trimmed)
+			proxyMode = &parsed
+		}
+	}
 	return egressapp.Input{
 		Name: value.Name, Scope: egressdomain.Scope(value.Scope), Enabled: value.Enabled, ProxyPool: value.ProxyPool,
+		ProxyMode:       proxyMode,
 		AccountCapacity: value.AccountCapacity,
 		ProxyURL:        value.ProxyURL, ProxyProfileID: value.ProxyProfileID,
 		ClearProxyURL: value.ClearProxyURL, UserAgent: value.UserAgent,
@@ -952,12 +968,14 @@ func (h *Handler) create(c *gin.Context) {
 		response.Error(c, http.StatusBadRequest, "invalidRequest", "请求参数无效")
 		return
 	}
-	value, err := h.service.Create(c.Request.Context(), request.input())
+	value, backfilled, err := h.service.CreateWithBackfill(c.Request.Context(), request.input())
 	if err != nil {
 		h.writeError(c, err)
 		return
 	}
-	response.Success(c, http.StatusCreated, newNodeResponse(value))
+	result := newNodeResponse(value)
+	result.BackfilledUUIDs = backfilled
+	response.Success(c, http.StatusCreated, result)
 }
 
 func (h *Handler) update(c *gin.Context) {
@@ -970,12 +988,14 @@ func (h *Handler) update(c *gin.Context) {
 		response.Error(c, http.StatusBadRequest, "invalidRequest", "请求参数无效")
 		return
 	}
-	value, err := h.service.Update(c.Request.Context(), id, request.input())
+	value, backfilled, err := h.service.UpdateWithBackfill(c.Request.Context(), id, request.input())
 	if err != nil {
 		h.writeError(c, err)
 		return
 	}
-	response.Success(c, http.StatusOK, newNodeResponse(value))
+	result := newNodeResponse(value)
+	result.BackfilledUUIDs = backfilled
+	response.Success(c, http.StatusOK, result)
 }
 
 func (h *Handler) proxyURL(c *gin.Context) {
@@ -1105,7 +1125,7 @@ func newNodeResponse(value egressdomain.PublicNode) nodeResponse {
 	return nodeResponse{
 		ID: value.ID, Name: value.Name, Scope: string(value.Scope), Enabled: value.Enabled,
 		ProxyConfigured: value.ProxyConfigured, ProxyDisplay: value.ProxyDisplay, ProxyFingerprint: value.ProxyFingerprint,
-		ProxyPool: value.ProxyPool, UserAgent: value.UserAgent, CookieConfigured: value.CookieConfigured,
+		ProxyPool: value.ProxyPool, ProxyMode: string(value.ProxyMode.Normalized()), UserAgent: value.UserAgent, CookieConfigured: value.CookieConfigured,
 		AccountBoundProxy: value.AccountBoundProxy,
 		SourceID:          value.SourceID, AccountCapacity: value.AccountCapacity,
 		ProxyProfileID: value.ProxyProfileID, ProxyProfileName: value.ProxyProfileName,
@@ -1527,6 +1547,8 @@ func parseOptionalAccountIDs(values []string) ([]uint64, error) {
 
 func (h *Handler) writeError(c *gin.Context, err error) {
 	switch {
+	case errors.Is(err, egressapp.ErrInvalidIPv6StickyProxy):
+		response.Error(c, http.StatusBadRequest, "invalidIPv6StickyProxy", err.Error())
 	case errors.Is(err, egressapp.ErrInvalidInput):
 		response.Error(c, http.StatusBadRequest, "invalidEgressNode", err.Error())
 	case errors.Is(err, egressapp.ErrNotFound):

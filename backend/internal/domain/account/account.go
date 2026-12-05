@@ -196,6 +196,9 @@ type Credential struct {
 	// EgressIdentity 是不含凭据和个人信息的稳定出口身份。
 	// 关联到同一 Web 账号的 Build/Console 只共享该值，不共享任何运行状态。
 	EgressIdentity string
+	// StickyProxyUUID 是分配给账号的 IPv6 粘性代理唯一标识（UUID v4 小写）。
+	// 启用 ipv6_sticky 出口模式时自动绑定，使每个账号固定在同一 IPv6 出口节点。
+	StickyProxyUUID string
 	// EgressNodeID 是账号显式绑定的出口节点。0 表示沿用当前 scope 的
 	// 池选择逻辑；非零值必须优先使用该节点，不能悄悄回退到其他代理。
 	EgressNodeID         uint64

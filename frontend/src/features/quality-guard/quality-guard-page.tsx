@@ -22,7 +22,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { DegradeAccountsPanel } from "@/features/quality-guard/degrade-accounts-panel";
 import { ProbeProfilesPanel } from "@/features/quality-guard/probe-profiles-panel";
 import { getQualityGuardStatus, runQualityTest, updateQualityGuardPolicy, type QualityGuardEvent, type QualityGuardNodeState, type QualityGuardPolicy, type QualityGuardStatistics, type QualityGuardStatus, type QualityTestResult } from "@/features/quality-guard/quality-guard-api";
-import { createEgressNode, deleteEgressNodes, listEgressNodes, updateEgressNode, updateEgressNodesEnabled, type EgressNodeDTO, type EgressNodeInput } from "@/features/settings/settings-api";
+import { validIPv6StickyProxyURL } from "@/features/settings/egress-proxy-mode";
+import { createEgressNode, deleteEgressNodes, listEgressNodes, updateEgressNode, updateEgressNodesEnabled, type EgressNodeDTO, type EgressNodeInput, type EgressProxyMode } from "@/features/settings/settings-api";
 import { ErrorState, TableLoadingRow } from "@/shared/components/data-state";
 import { DataTableFilters } from "@/shared/components/data-table-filters";
 import { PageHeader } from "@/shared/components/page-header";
@@ -109,23 +110,37 @@ export function QualityGuardPage() {
         ...nodeForm,
         name: nodeForm.name.trim(),
         scope: "grok_build",
+        proxyMode: nodeForm.proxyMode,
+        proxyPool: nodeForm.proxyMode === "proxy_pool",
         proxyURL: nodeForm.proxyURL?.trim() || undefined,
         userAgent: "",
         cloudflareCookies: undefined,
       };
       return editingNode ? updateEgressNode(editingNode.id, input) : createEgressNode(input);
     },
-    onSuccess: () => {
+    onSuccess: (savedNode) => {
       setEditingNode(undefined);
       void refreshNodeQueries();
-      toast.success(t("settings.egress.saved"), { id: NODE_ACTION_TOAST_ID });
+      if (savedNode.proxyMode === "ipv6_sticky" || (savedNode.backfilledUuids ?? 0) > 0) {
+        void queryClient.invalidateQueries({ queryKey: ["accounts"] });
+      }
+      if ((savedNode.backfilledUuids ?? 0) > 0) {
+        toast.success(t("settings.egress.savedWithStickyBackfill", { count: savedNode.backfilledUuids }), { id: NODE_ACTION_TOAST_ID });
+      } else {
+        toast.success(t("settings.egress.saved"), { id: NODE_ACTION_TOAST_ID });
+      }
     },
     onError: (error) => toast.error(error instanceof Error ? error.message : t("settings.egress.operationFailed"), { id: NODE_ACTION_TOAST_ID }),
   });
   const toggleNodeMutation = useMutation({
     mutationFn: ({ node, enabled }: { node: EgressNodeDTO; enabled: boolean }) => updateEgressNodesEnabled([node.id], enabled),
-    onSuccess: (_, { enabled }) => {
+    onSuccess: (result, { enabled }) => {
       void refreshNodeQueries();
+      if (enabled && (result.backfilledUuids ?? 0) > 0) {
+        void queryClient.invalidateQueries({ queryKey: ["accounts"] });
+        toast.success(t("qualityGuard.nodeEnabledWithStickyBackfill", { count: result.backfilledUuids }), { id: NODE_ACTION_TOAST_ID });
+        return;
+      }
       toast.success(t(enabled ? "qualityGuard.nodeEnabled" : "qualityGuard.nodeDisabled"), { id: NODE_ACTION_TOAST_ID });
     },
     onError: (error) => toast.error(error instanceof Error ? error.message : t("settings.egress.operationFailed"), { id: NODE_ACTION_TOAST_ID }),
@@ -133,9 +148,14 @@ export function QualityGuardPage() {
   const { mutate: mutateToggleNode } = toggleNodeMutation;
   const batchToggleMutation = useMutation({
     mutationFn: ({ nodes, enabled }: { nodes: EgressNodeDTO[]; enabled: boolean }) => updateEgressNodesEnabled(nodes.map((node) => node.id), enabled),
-    onSuccess: (_, { enabled }) => {
+    onSuccess: (result, { enabled }) => {
       setSelectedNodeIDs(new Set());
       void refreshNodeQueries();
+      if (enabled && (result.backfilledUuids ?? 0) > 0) {
+        void queryClient.invalidateQueries({ queryKey: ["accounts"] });
+        toast.success(t("qualityGuard.nodesEnabledWithStickyBackfill", { count: result.backfilledUuids }), { id: NODE_ACTION_TOAST_ID });
+        return;
+      }
       toast.success(t(enabled ? "qualityGuard.nodesEnabled" : "qualityGuard.nodesDisabled"), { id: NODE_ACTION_TOAST_ID });
     },
     onError: (error) => toast.error(error instanceof Error ? error.message : t("settings.egress.operationFailed"), { id: NODE_ACTION_TOAST_ID }),
@@ -160,7 +180,8 @@ export function QualityGuardPage() {
       name: node.name,
       scope: "grok_build",
       enabled: node.enabled,
-      proxyPool: node.proxyPool,
+      proxyMode: node.proxyMode,
+      proxyPool: node.proxyMode === "proxy_pool",
       accountCapacity: node.accountCapacity,
       proxyURL: "",
       userAgent: "",
@@ -379,7 +400,7 @@ const NodeRow = memo(function NodeRow({ node, protectedNode, selected, onSelect,
   const classification = state?.last_classification || "unknown";
   return <TableRow>
     <TableCell className="px-3"><Checkbox checked={selected} disabled={protectedNode} onCheckedChange={(checked) => onSelect(node.id, checked === true)} aria-label={t("common.selectItem", { name: node.name })} /></TableCell>
-    <TableCell><div className="font-medium">{node.name}</div><div className="mt-0.5 text-[11px] text-muted-foreground">ID {node.id}</div></TableCell>
+    <TableCell><div className="font-medium">{node.name}</div><div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted-foreground"><span>ID {node.id}</span>{node.proxyMode === "ipv6_sticky" ? <Badge variant="outline" className="h-4 border-sky-500/40 px-1 text-[10px] font-normal text-sky-700 dark:text-sky-300">{t("settings.egress.proxyModeIPv6StickyShort")}</Badge> : null}</div></TableCell>
     <TableCell><StateBadge node={node} state={state} protectedNode={protectedNode} /></TableCell>
     <TableCell className="text-right text-xs tabular-nums"><span className="font-medium">{node.assignedAccountCount}</span>{node.accountCapacity > 0 ? <span className="text-muted-foreground"> / {node.accountCapacity}</span> : null}</TableCell>
     <TableCell className={cn("text-right font-mono text-xs tabular-nums", classification === "hard" && "font-medium text-destructive", classification === "soft" && "text-amber-600 dark:text-amber-400")}>{state?.last_observed_at ? formatTPS(state.last_output_tps) : "-"}</TableCell>
@@ -405,7 +426,11 @@ const NodeRow = memo(function NodeRow({ node, protectedNode, selected, onSelect,
 
 function NodeEditor({ open, editingNode, form, onFormChange, onOpenChange, onSave, saving }: { open: boolean; editingNode: EgressNodeDTO | null | undefined; form: EgressNodeInput; onFormChange: (form: EgressNodeInput) => void; onOpenChange: (open: boolean) => void; onSave: () => void; saving: boolean }) {
   const { t } = useTranslation();
-  const proxyConfigured = Boolean(editingNode?.proxyConfigured || form.proxyURL?.trim());
+  const trimmedProxyURL = form.proxyURL?.trim() ?? "";
+  const proxyConfigured = Boolean(editingNode?.proxyConfigured || trimmedProxyURL);
+  const ipv6StickyProxyMissing = form.proxyMode === "ipv6_sticky" && !proxyConfigured;
+  const ipv6StickyProxyInvalid = form.proxyMode === "ipv6_sticky" && Boolean(trimmedProxyURL) && !validIPv6StickyProxyURL(trimmedProxyURL);
+  const proxyPoolMissing = form.proxyMode === "proxy_pool" && !proxyConfigured;
   return <Dialog open={open} onOpenChange={onOpenChange}>
     <DialogContent className="max-h-[calc(100svh-2rem)] overflow-y-auto sm:max-w-[520px]">
       <DialogHeader className="pr-8">
@@ -426,22 +451,32 @@ function NodeEditor({ open, editingNode, form, onFormChange, onOpenChange, onSav
         <NodeField label={t("settings.egress.capacity")} controlId="quality-node-capacity" help={t("qualityGuard.nodeCapacityHelp")}>
           <Input id="quality-node-capacity" type="number" min={0} max={100000} placeholder={t("settings.egress.unlimited")} value={form.accountCapacity || ""} onChange={(event) => onFormChange({ ...form, accountCapacity: Number(event.target.value) })} />
         </NodeField>
-        <NodeField label={t("settings.egress.proxyURL")} controlId="quality-node-proxy" help={t("settings.egress.proxyProtocols")}>
-          <Input id="quality-node-proxy" type="password" autoComplete="new-password" placeholder={editingNode?.proxyConfigured ? t("settings.egress.keepConfigured") : "socks5h://user:pass@host:port"} value={form.proxyURL ?? ""} onChange={(event) => {
-            const proxyURL = event.target.value;
-            onFormChange({ ...form, proxyURL, proxyPool: editingNode?.proxyConfigured || proxyURL.trim() ? form.proxyPool : false });
-          }} />
+        <NodeField
+          label={t("settings.egress.proxyMode")}
+          controlId="quality-node-proxy-mode"
+          help={t(form.proxyMode === "ipv6_sticky" ? "settings.egress.proxyModeIPv6StickyHelp" : form.proxyMode === "proxy_pool" ? "settings.egress.proxyModePoolHelp" : "settings.egress.proxyModeStandardHelp")}
+        >
+          <Tabs value={form.proxyMode} onValueChange={(value) => {
+            const proxyMode = value as EgressProxyMode;
+            onFormChange({ ...form, proxyMode, proxyPool: proxyMode === "proxy_pool" });
+          }}>
+            <TabsList id="quality-node-proxy-mode" className="grid w-full grid-cols-3 bg-muted/55">
+              <TabsTrigger value="standard" className="font-normal">{t("settings.egress.proxyModeStandard")}</TabsTrigger>
+              <TabsTrigger value="proxy_pool" className="font-normal">{t("settings.egress.proxyModePool")}</TabsTrigger>
+              <TabsTrigger value="ipv6_sticky" className="font-normal">{t("settings.egress.proxyModeIPv6Sticky")}</TabsTrigger>
+            </TabsList>
+          </Tabs>
         </NodeField>
-        <div className="flex items-start justify-between gap-4 rounded-md bg-muted/45 px-3 py-2.5">
-          <div className="space-y-1">
-            <Label htmlFor="quality-node-proxy-pool">{t("settings.egress.proxyPool")}</Label>
-            <p className="max-w-[390px] text-xs leading-5 text-muted-foreground">{t("settings.egress.proxyPoolHelp")}</p>
-          </div>
-          <Switch id="quality-node-proxy-pool" className="mt-0.5" checked={form.proxyPool} disabled={!proxyConfigured} onCheckedChange={(proxyPool) => onFormChange({ ...form, proxyPool })} />
-        </div>
+        <NodeField label={t("settings.egress.proxyURL")} controlId="quality-node-proxy" help={t("settings.egress.proxyProtocols")}>
+          <Input id="quality-node-proxy" type="password" autoComplete="new-password" aria-invalid={ipv6StickyProxyInvalid} placeholder={editingNode?.proxyConfigured ? t("settings.egress.keepConfigured") : form.proxyMode === "ipv6_sticky" ? "socks5://user-sticky:pass@host:1080" : "socks5h://user:pass@host:port"} value={form.proxyURL ?? ""} onChange={(event) => {
+            const proxyURL = event.target.value;
+            onFormChange({ ...form, proxyURL });
+          }} />
+          {ipv6StickyProxyInvalid ? <p className="text-xs text-destructive">{t("settings.egress.invalidIPv6StickyProxy")}</p> : ipv6StickyProxyMissing ? <p className="text-xs text-muted-foreground">{t("settings.egress.ipv6StickyProxyRequired")}</p> : proxyPoolMissing ? <p className="text-xs text-muted-foreground">{t("settings.egress.proxyPoolProxyRequired")}</p> : null}
+        </NodeField>
         <DialogFooter>
           <Button type="button" variant="secondary" size="sm" disabled={saving} onClick={() => onOpenChange(false)}>{t("common.cancel")}</Button>
-          <Button type="submit" size="sm" disabled={!form.name.trim() || saving}>{saving ? <Spinner /> : null}{t("common.save")}</Button>
+          <Button type="submit" size="sm" disabled={!form.name.trim() || saving || ipv6StickyProxyInvalid || ipv6StickyProxyMissing || proxyPoolMissing}>{saving ? <Spinner /> : null}{t("common.save")}</Button>
         </DialogFooter>
       </form>
     </DialogContent>
@@ -457,7 +492,7 @@ function NodeField({ label, controlId, help, children }: { label: string; contro
 }
 
 function emptyNodeInput(): EgressNodeInput {
-  return { name: "", scope: "grok_build", enabled: true, proxyPool: false, accountCapacity: 0, proxyURL: "", userAgent: "", cloudflareCookies: "" };
+  return { name: "", scope: "grok_build", enabled: true, proxyMode: "standard", proxyPool: false, accountCapacity: 0, proxyURL: "", userAgent: "", cloudflareCookies: "" };
 }
 
 function StateBadge({ node, state, protectedNode }: { node: EgressNodeDTO; state?: QualityGuardNodeState; protectedNode: boolean }) {

@@ -12,6 +12,7 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/domain/account"
 	"github.com/chenyme/grok2api/backend/internal/domain/media"
 	"github.com/chenyme/grok2api/backend/internal/repository"
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -74,7 +75,7 @@ func (r *AccountRepository) List(ctx context.Context, input repository.AccountLi
 			query = query.Where("provider_accounts.id = ?", id)
 		} else {
 			pattern := "%" + strings.ToLower(search) + "%"
-			query = query.Where("LOWER(name) LIKE ? OR LOWER(email) LIKE ? OR LOWER(user_id) LIKE ? OR LOWER(team_id) LIKE ?", pattern, pattern, pattern, pattern)
+			query = query.Where("LOWER(name) LIKE ? OR LOWER(email) LIKE ? OR LOWER(user_id) LIKE ? OR LOWER(team_id) LIKE ? OR LOWER(sticky_proxy_uuid) LIKE ?", pattern, pattern, pattern, pattern, pattern)
 		}
 	}
 	switch input.Filter.QuotaType {
@@ -1255,8 +1256,11 @@ func linkedWebEgressIdentity(stored, sourceKey string) string {
 func (r *AccountRepository) UpsertByIdentity(ctx context.Context, value account.Credential) (account.Credential, bool, error) {
 	var result repository.AccountUpsertResult
 	err := r.db.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var err error
-		result, err = upsertAccountByIdentity(tx, value)
+		stickyActive, err := hasEnabledIPv6StickyNode(tx)
+		if err != nil {
+			return err
+		}
+		result, err = upsertAccountByIdentity(tx, value, stickyActive)
 		return err
 	})
 	if err != nil {
@@ -1273,6 +1277,10 @@ func (r *AccountRepository) UpsertManyByIdentity(ctx context.Context, values []a
 	}
 	results := make([]repository.AccountUpsertResult, len(values))
 	err := r.db.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		stickyActive, err := hasEnabledIPv6StickyNode(tx)
+		if err != nil {
+			return err
+		}
 		identityKeys := make([]string, 0, len(values))
 		sourceKeysByProvider := make(map[account.Provider][]string)
 		for _, value := range values {
@@ -1317,7 +1325,7 @@ func (r *AccountRepository) UpsertManyByIdentity(ctx context.Context, values []a
 			if foundByIdentity || foundBySource {
 				current = &existing
 			}
-			result, stored, err := upsertKnownAccountByIdentity(tx, value, current)
+			result, stored, err := upsertKnownAccountByIdentity(tx, value, current, stickyActive)
 			if err != nil {
 				return err
 			}
@@ -1340,7 +1348,7 @@ func (r *AccountRepository) UpsertManyByIdentity(ctx context.Context, values []a
 	return results, nil
 }
 
-func upsertAccountByIdentity(tx *gorm.DB, value account.Credential) (repository.AccountUpsertResult, error) {
+func upsertAccountByIdentity(tx *gorm.DB, value account.Credential, stickyActive bool) (repository.AccountUpsertResult, error) {
 	row := fromAccountDomain(value)
 	var byIdentity accountModel
 	identityErr := tx.Where("identity_key = ?", row.IdentityKey).First(&byIdentity).Error
@@ -1360,14 +1368,14 @@ func upsertAccountByIdentity(tx *gorm.DB, value account.Credential) (repository.
 		return repository.AccountUpsertResult{}, fmt.Errorf("账号身份与来源凭据指向不同账号")
 	}
 	if identityErr == nil {
-		result, _, err := upsertKnownAccountByIdentity(tx, value, &byIdentity)
+		result, _, err := upsertKnownAccountByIdentity(tx, value, &byIdentity, stickyActive)
 		return result, err
 	}
 	if len(sourceRows) == 1 {
-		result, _, err := upsertKnownAccountByIdentity(tx, value, &sourceRows[0])
+		result, _, err := upsertKnownAccountByIdentity(tx, value, &sourceRows[0], stickyActive)
 		return result, err
 	}
-	result, _, err := upsertKnownAccountByIdentity(tx, value, nil)
+	result, _, err := upsertKnownAccountByIdentity(tx, value, nil, stickyActive)
 	return result, err
 }
 
@@ -1375,7 +1383,7 @@ func providerSourceLookupKey(providerValue, sourceKey string) string {
 	return providerValue + "\x00" + sourceKey
 }
 
-func upsertKnownAccountByIdentity(tx *gorm.DB, value account.Credential, existing *accountModel) (repository.AccountUpsertResult, accountModel, error) {
+func upsertKnownAccountByIdentity(tx *gorm.DB, value account.Credential, existing *accountModel, stickyActive bool) (repository.AccountUpsertResult, accountModel, error) {
 	row := fromAccountDomain(value)
 	if existing != nil {
 		if value.EncryptedCloudflareCookie == "" || value.ConsoleAPIKeyID == "" || value.EncryptedConsoleWorkOSSession == "" {
@@ -1411,6 +1419,10 @@ func upsertKnownAccountByIdentity(tx *gorm.DB, value account.Credential, existin
 		row.BuildAPIFallback = existing.BuildAPIFallback
 		row.BuildRouteMode = existing.BuildRouteMode
 		row.BuildSuperEntitled = existing.BuildSuperEntitled
+		row.StickyProxyUUID = existing.StickyProxyUUID
+		if row.StickyProxyUUID == "" && stickyActive {
+			row.StickyProxyUUID = uuid.NewString()
+		}
 		row.EgressNodeID = existing.EgressNodeID
 		row.EgressAssignmentMode = existing.EgressAssignmentMode
 		row.EgressAssignedAt = existing.EgressAssignedAt
@@ -1426,6 +1438,9 @@ func upsertKnownAccountByIdentity(tx *gorm.DB, value account.Credential, existin
 			return repository.AccountUpsertResult{}, accountModel{}, err
 		}
 		return repository.AccountUpsertResult{ID: row.ID}, row, nil
+	}
+	if row.StickyProxyUUID == "" && stickyActive {
+		row.StickyProxyUUID = uuid.NewString()
 	}
 	if row.AuthStatus == "" {
 		row.AuthStatus = string(account.AuthStatusActive)
@@ -1458,7 +1473,7 @@ func (r *AccountRepository) Update(ctx context.Context, value account.Credential
 	var storedProvider account.Provider
 	if err := r.db.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var existing accountModel
-		if err := tx.Select("id", "identity_key", "created_at", "provider", "auth_status", "reauth_marked_at").First(&existing, value.ID).Error; err != nil {
+		if err := tx.Select("id", "identity_key", "created_at", "provider", "auth_status", "reauth_marked_at", "sticky_proxy_uuid").First(&existing, value.ID).Error; err != nil {
 			return err
 		}
 		storedProvider = account.Provider(existing.Provider)
@@ -1468,6 +1483,7 @@ func (r *AccountRepository) Update(ctx context.Context, value account.Credential
 		// 身份同步补充的 user_id/email 不得让普通编辑重写持久化身份键。
 		row.IdentityKey = existing.IdentityKey
 		row.CreatedAt = existing.CreatedAt
+		row.StickyProxyUUID = existing.StickyProxyUUID
 		applyReauthMarkedAtTransition(&row, existing)
 		if err := tx.Save(&row).Error; err != nil {
 			return err

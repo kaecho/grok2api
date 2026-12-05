@@ -1,8 +1,9 @@
-import { Bot, Compass, Handshake, SquareTerminal, VenusAndMars, Webhook, type LucideIcon } from "lucide-react";
+import { Bot, Compass, Fingerprint, Handshake, SquareTerminal, VenusAndMars, Webhook, type LucideIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type { AccountDTO, AccountProvider, LinkedAccountDTO } from "@/features/accounts/accounts-api";
+import { shortStickyUuid } from "@/features/settings/egress-proxy-mode";
 import { cn } from "@/shared/lib/cn";
 import { formatDateTime } from "@/shared/lib/format";
 
@@ -60,7 +61,7 @@ export function AccountNameCell({ account }: { account: AccountDTO }) {
           <TooltipContent>{account.name}</TooltipContent>
         </Tooltip>
       </div>
-      <div className="flex min-h-4 w-fit min-w-0 items-center">
+      <div className="flex min-h-4 w-fit max-w-full min-w-0 items-center">
         <Tooltip>
           <TooltipTrigger asChild>
             <div
@@ -142,6 +143,26 @@ export function AccountNameCell({ account }: { account: AccountDTO }) {
                   : account.buildBotFlagSource === 1
                     ? t("accounts.botRiskTooltipSource1")
                     : t("accounts.botRiskTooltip")}
+              </TooltipContent>
+            </Tooltip>
+          </>
+        ) : null}
+        {account.stickyProxyUuid ? (
+          <>
+            <span className="mx-2 h-3 w-px shrink-0 bg-border" aria-hidden="true" />
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span
+                  tabIndex={0}
+                  aria-label={t("accounts.stickyUuidTooltip", { uuid: account.stickyProxyUuid })}
+                  className="inline-flex min-w-0 cursor-help items-center gap-1 text-sky-600 focus-visible:outline-none dark:text-sky-400"
+                >
+                  <Fingerprint className="size-3 shrink-0" />
+                  <code className="truncate font-mono text-[10px] leading-none">{shortStickyUuid(account.stickyProxyUuid)}</code>
+                </span>
+              </TooltipTrigger>
+              <TooltipContent className="font-mono text-xs">
+                {t("accounts.stickyUuidTooltip", { uuid: account.stickyProxyUuid })}
               </TooltipContent>
             </Tooltip>
           </>

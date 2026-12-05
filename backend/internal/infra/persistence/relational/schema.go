@@ -62,6 +62,8 @@ var schemaIndexes = []string{
 	// SQLite 通过重建表修改 CHECK 约束，重建会删除独立存储的 GORM 唯一索引；
 	// 在统一索引阶段显式恢复这些数据完整性约束。
 	"CREATE UNIQUE INDEX IF NOT EXISTS idx_provider_accounts_identity_key ON provider_accounts(identity_key)",
+	"CREATE UNIQUE INDEX IF NOT EXISTS uidx_accounts_sticky_proxy_uuid ON provider_accounts(sticky_proxy_uuid) WHERE sticky_proxy_uuid <> ''",
+	"CREATE INDEX IF NOT EXISTS idx_accounts_missing_sticky_uuid ON provider_accounts(id) WHERE sticky_proxy_uuid = ''",
 	"CREATE INDEX IF NOT EXISTS idx_accounts_routing ON provider_accounts(provider, enabled, auth_status, priority DESC, id ASC)",
 	"CREATE INDEX IF NOT EXISTS idx_accounts_created_id ON provider_accounts(created_at DESC, id DESC)",
 	"CREATE INDEX IF NOT EXISTS idx_accounts_auto_clean_reauth ON provider_accounts(auth_status, reauth_marked_at, id)",
@@ -88,6 +90,7 @@ var schemaIndexes = []string{
 	"CREATE INDEX IF NOT EXISTS idx_client_key_models_route_key ON client_key_models(model_route_id, client_key_id)",
 	"CREATE INDEX IF NOT EXISTS idx_billing_reservations_expiry ON billing_reservations(expires_at, client_key_id)",
 	"CREATE INDEX IF NOT EXISTS idx_egress_nodes_scope_health ON egress_nodes(scope, enabled, health DESC, id ASC)",
+	"CREATE INDEX IF NOT EXISTS idx_egress_nodes_proxy_mode_enabled ON egress_nodes(proxy_mode, enabled)",
 	"CREATE INDEX IF NOT EXISTS idx_egress_nodes_probe_due ON egress_nodes(enabled, last_probed_at, id)",
 	"CREATE INDEX IF NOT EXISTS idx_egress_nodes_proxy_profile ON egress_nodes(proxy_profile_id, id)",
 	"CREATE INDEX IF NOT EXISTS idx_egress_sources_scope_name ON egress_subscription_sources(scope, LOWER(name), id)",
@@ -138,6 +141,7 @@ func (d *Database) initializeSchema(ctx context.Context) error {
 	hadTierScope := hadClientKeys && db.Migrator().HasColumn(&clientKeyModel{}, "TierScopeMask")
 	hadLegacyAccountPool := hadClientKeys && db.Migrator().HasColumn("client_keys", "account_pool")
 	hadGlobalSubscriptionProxy := db.Migrator().HasTable("egress_operations_config") && db.Migrator().HasColumn("egress_operations_config", "encrypted_subscription_proxy_url")
+	hadEgressProxyMode := db.Migrator().HasTable(&egressNodeModel{}) && db.Migrator().HasColumn(&egressNodeModel{}, "ProxyMode")
 	// all 作用域会让 Build 与 Web 共用 UA、健康度和冷却状态，升级时直接移除旧节点。
 	if db.Migrator().HasTable(&egressNodeModel{}) {
 		if err := db.Where("scope = ?", "all").Delete(&egressNodeModel{}).Error; err != nil {
@@ -165,6 +169,15 @@ func (d *Database) initializeSchema(ctx context.Context) error {
 	}
 	if err := d.migrateStandaloneEgressProxyProfiles(ctx); err != nil {
 		return fmt.Errorf("迁移独立出口代理配置: %w", err)
+	}
+	if err := d.migrateEgressNodeProxyMode(ctx, !hadEgressProxyMode); err != nil {
+		return fmt.Errorf("迁移出口节点代理模式: %w", err)
+	}
+	if err := d.ensureEgressProxyModeConstraints(ctx); err != nil {
+		return fmt.Errorf("迁移出口节点代理模式约束: %w", err)
+	}
+	if err := d.ensureAccountStickyUUIDConstraints(ctx); err != nil {
+		return fmt.Errorf("迁移账号粘性 UUID 约束: %w", err)
 	}
 	if err := d.migrateClientKeyAccountScopes(ctx, hadLegacyAccountPool, !hadProviderScope, !hadTierScope); err != nil {
 		return fmt.Errorf("迁移客户端 Key 调用范围: %w", err)
@@ -521,6 +534,29 @@ func (d *Database) ensureEgressAssetScopeConstraints(ctx context.Context) error 
 		{model: &egressSubscriptionSourceModel{}, table: "egress_subscription_sources", name: "chk_egress_subscription_sources_scope"},
 		{model: &requestAuditModel{}, table: "request_audits", name: "chk_request_audits_egress_scope"},
 	}, "grok_console_asset")
+}
+
+// migrateEgressNodeProxyMode promotes historical proxy_pool=true rows when the
+// proxy_mode column is first added.
+func (d *Database) migrateEgressNodeProxyMode(ctx context.Context, columnAdded bool) error {
+	if !columnAdded {
+		return nil
+	}
+	return d.db.WithContext(ctx).Model(&egressNodeModel{}).
+		Where("proxy_pool = ? AND proxy_mode = ?", true, "standard").
+		Update("proxy_mode", "proxy_pool").Error
+}
+
+func (d *Database) ensureEgressProxyModeConstraints(ctx context.Context) error {
+	return d.ensureNamedConstraints(ctx, []consoleConstraint{
+		{model: &egressNodeModel{}, table: "egress_nodes", name: "chk_egress_nodes_proxy_mode"},
+	}, "ipv6_sticky")
+}
+
+func (d *Database) ensureAccountStickyUUIDConstraints(ctx context.Context) error {
+	return d.ensureNamedConstraints(ctx, []consoleConstraint{
+		{model: &accountModel{}, table: "provider_accounts", name: "chk_accounts_sticky_proxy_uuid"},
+	}, "36")
 }
 
 // ensureAuditOperationConstraints upgrades existing databases so Codex remote

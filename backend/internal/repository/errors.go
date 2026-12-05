@@ -11,9 +11,10 @@ var (
 	ErrLimitExceeded              = errors.New("repository: limit exceeded")
 	ErrInvalidRecord              = errors.New("repository: invalid record")
 	ErrAccountPoolMismatch        = errors.New("repository: account pool mismatch")
-	ErrEgressFallbackInUse        = errors.New("repository: egress fallback node in use")
-	ErrEgressProxyProfileNotFound = errors.New("repository: egress proxy profile not found")
-	ErrEgressProxyProfileInUse    = errors.New("repository: egress proxy profile in use")
+	ErrEgressFallbackInUse                      = errors.New("repository: egress fallback node in use")
+	ErrEgressProxyProfileNotFound               = errors.New("repository: egress proxy profile not found")
+	ErrEgressProxyProfileInUse                  = errors.New("repository: egress proxy profile in use")
+	ErrEgressProxyProfileIPv6StickyIncompatible = errors.New("repository: egress proxy profile incompatible with ipv6_sticky node")
 )
 
 // InvalidBatchRecordError identifies a deterministic invalid record without

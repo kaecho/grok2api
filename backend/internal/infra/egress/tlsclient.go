@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -85,7 +86,7 @@ func newBrowserClient(proxyURL, userAgent string) (*browserClient, error) {
 			}
 			options = append(options, tlsclient.WithDialContext(dialer.DialContext))
 		} else {
-			options = append(options, tlsclient.WithProxyUrl(proxyURL))
+			options = append(options, tlsclient.WithProxyUrl(normalizeBrowserProxyURL(parsed)))
 		}
 	}
 	client, err := tlsclient.NewHttpClient(tlsclient.NewNoopLogger(), options...)
@@ -93,6 +94,18 @@ func newBrowserClient(proxyURL, userAgent string) (*browserClient, error) {
 		return nil, err
 	}
 	return &browserClient{inner: client}, nil
+}
+
+// normalizeBrowserProxyURL defaults portless socks5/socks5h URLs to port 1080
+// so bogdanfinn/tls-client matches golang.org/x/net/proxy.FromURL used by
+// buildclient and egress probes.
+func normalizeBrowserProxyURL(parsed *url.URL) string {
+	cloned := *parsed
+	scheme := strings.ToLower(cloned.Scheme)
+	if (scheme == "socks5" || scheme == "socks5h") && cloned.Port() == "" && cloned.Hostname() != "" {
+		cloned.Host = net.JoinHostPort(cloned.Hostname(), "1080")
+	}
+	return cloned.String()
 }
 
 func browserProfile(userAgent string) profiles.ClientProfile {

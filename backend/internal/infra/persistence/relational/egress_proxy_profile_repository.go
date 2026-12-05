@@ -73,12 +73,30 @@ func (r *EgressRepository) CreateEgressProxyProfile(ctx context.Context, value e
 }
 
 func (r *EgressRepository) UpdateEgressProxyProfile(ctx context.Context, value egress.ProxyProfile, proxyChanged bool) (egress.ProxyProfile, []uint64, error) {
+	return r.UpdateEgressProxyProfileWithModeCheck(ctx, value, proxyChanged, true)
+}
+
+// UpdateEgressProxyProfileWithModeCheck updates a reusable proxy profile while
+// atomically rejecting incompatible proxy URLs when any bound node uses
+// ipv6_sticky mode.
+func (r *EgressRepository) UpdateEgressProxyProfileWithModeCheck(ctx context.Context, value egress.ProxyProfile, proxyChanged, ipv6StickyCompatible bool) (egress.ProxyProfile, []uint64, error) {
 	var updated egressProxyProfileModel
 	var nodeIDs []uint64
 	var boundNodeCount int64
 	err := r.db.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&updated, value.ID).Error; err != nil {
 			return err
+		}
+		if proxyChanged && !ipv6StickyCompatible {
+			var stickyCount int64
+			if err := tx.Model(&egressNodeModel{}).
+				Where("proxy_profile_id = ? AND proxy_mode = ?", value.ID, string(egress.ProxyModeIPv6Sticky)).
+				Limit(1).Count(&stickyCount).Error; err != nil {
+				return err
+			}
+			if stickyCount > 0 {
+				return repository.ErrEgressProxyProfileIPv6StickyIncompatible
+			}
 		}
 		updated.Name = value.Name
 		if proxyChanged {

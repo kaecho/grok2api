@@ -34,6 +34,7 @@ import {
   type EgressSourceDTO,
   type EgressSourceInput,
 } from "@/features/settings/settings-api";
+import { isFallbackEligibleEgressNode } from "@/features/settings/egress-proxy-mode";
 import { validSubscriptionProxyURL } from "@/features/settings/settings-model";
 import { formatDateTime } from "@/shared/lib/format";
 import { ErrorState, LoadingState, TableLoadingRow } from "@/shared/components/data-state";
@@ -382,7 +383,7 @@ export function EgressSources({ scopeLabel }: { scopeLabel: (scope: EgressScope)
 }
 
 function fallbackNodeCandidates(nodes: EgressNodeDTO[], scope: EgressScope): EgressNodeDTO[] {
-  return nodes.filter((node) => node.enabled && node.proxyConfigured && !node.proxyPool && !node.accountBoundProxy && !nodeCooling(node) && supportsFallbackScope(node.scope, scope));
+  return nodes.filter((node) => isFallbackEligibleEgressNode(node) && !nodeCooling(node) && supportsFallbackScope(node.scope, scope));
 }
 
 function nodeCooling(node: EgressNodeDTO): boolean {

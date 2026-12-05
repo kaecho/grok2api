@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -100,5 +101,77 @@ func TestFromFHTTPResponseOwnsHeadersAndPreservesDeferredTrailers(t *testing.T) 
 	}
 	if response.Trailer.Get("X-Usage") != "42" {
 		t.Fatalf("deferred trailer was lost: %#v", response.Trailer)
+	}
+}
+
+func TestNormalizeBrowserProxyURLDefaultsSOCKS5Port(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{
+			raw:  "socks5://emptysuns-sticky:emptysuns@129.152.5.138",
+			want: "socks5://emptysuns-sticky:emptysuns@129.152.5.138:1080",
+		},
+		{
+			raw:  "socks5h://emptysuns:p%40ss@proxy.example",
+			want: "socks5h://emptysuns:p%40ss@proxy.example:1080",
+		},
+		{
+			raw:  "socks5://user:pass@[2001:db8::1]",
+			want: "socks5://user:pass@[2001:db8::1]:1080",
+		},
+		{
+			raw:  "socks5://user:pass@129.152.5.138:2260",
+			want: "socks5://user:pass@129.152.5.138:2260",
+		},
+		{
+			raw:  "http://user:pass@proxy.example",
+			want: "http://user:pass@proxy.example",
+		},
+	}
+	for _, tc := range cases {
+		parsed, err := url.Parse(tc.raw)
+		if err != nil {
+			t.Fatalf("url.Parse(%q) failed: %v", tc.raw, err)
+		}
+		if got := normalizeBrowserProxyURL(parsed); got != tc.want {
+			t.Errorf("normalizeBrowserProxyURL(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestNewBrowserClientDefaultsPortlessSOCKS5Proxy(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{
+			raw:  "socks5://user:pass@127.0.0.1",
+			want: "socks5://user:pass@127.0.0.1:1080",
+		},
+		{
+			raw:  "socks5h://user:pass@[::1]",
+			want: "socks5h://user:pass@[::1]:1080",
+		},
+	}
+	for _, tc := range cases {
+		client, err := newBrowserClient(tc.raw, DefaultUserAgent)
+		if err != nil {
+			t.Fatalf("newBrowserClient(%q) error: %v", tc.raw, err)
+		}
+		defer client.CloseIdleConnections()
+		if got := client.inner.GetProxy(); got != tc.want {
+			t.Fatalf("client.inner.GetProxy() = %q, want %q", got, tc.want)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		conn, dialErr := client.inner.GetDialer().DialContext(ctx, "tcp", "example.com:443")
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if dialErr != nil && strings.Contains(dialErr.Error(), "missing port in address") {
+			t.Fatalf("portless SOCKS5 dialer still failed with missing port: %v", dialErr)
+		}
 	}
 }

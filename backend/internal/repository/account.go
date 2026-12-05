@@ -89,6 +89,14 @@ type RoutingLayerRepository interface {
 	ListRoutingAccountOverlays(ctx context.Context, provider account.Provider, modelRouteID uint64, upstreamModel string) (account.RoutingOverlaySnapshot, error)
 }
 
+// StickyProxyUUIDRepository manages per-account IPv6 sticky proxy UUID bindings.
+type StickyProxyUUIDRepository interface {
+	EnsureAllStickyProxyUUIDs(ctx context.Context) (int64, error)
+	EnsureAccountStickyProxyUUID(ctx context.Context, accountID uint64) (string, error)
+	RotateAccountStickyProxyUUID(ctx context.Context, accountID uint64) (string, account.Credential, error)
+	RotateAccountsStickyProxyUUID(ctx context.Context, provider account.Provider, ids []uint64) ([]string, int64, error)
+}
+
 // AccountRepository 定义 OAuth 账号和额度快照持久化能力。
 type AccountRepository interface {
 	List(ctx context.Context, query AccountListQuery) ([]account.Credential, int64, error)

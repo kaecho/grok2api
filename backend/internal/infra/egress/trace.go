@@ -28,6 +28,8 @@ type Trace struct {
 
 type traceContextKey struct{}
 type accountContextKey struct{}
+type accountIDContextKey struct{}
+type stickyUUIDContextKey struct{}
 type egressNodeContextKey struct{}
 type qualityProbeContextKey struct{}
 
@@ -37,8 +39,48 @@ func WithAccount(ctx context.Context, provider string, accountID uint64) context
 	if ctx == nil || strings.TrimSpace(provider) == "" || accountID == 0 {
 		return ctx
 	}
+	ctx = WithAccountID(ctx, accountID)
 	return WithAccountIdentity(ctx, strings.TrimSpace(provider)+"_"+fmt.Sprintf("%d", accountID))
 }
+
+// WithAccountID attaches the persisted account row ID so IPv6 sticky egress can
+// lazily assign and persist a sticky UUID if a cached credential lacked one.
+func WithAccountID(ctx context.Context, accountID uint64) context.Context {
+	if ctx == nil || accountID == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, accountIDContextKey{}, accountID)
+}
+
+func accountIDFromContext(ctx context.Context) uint64 {
+	if ctx == nil {
+		return 0
+	}
+	value, _ := ctx.Value(accountIDContextKey{}).(uint64)
+	return value
+}
+
+// WithStickyUUID attaches the account's persisted IPv6 sticky proxy UUID so
+// ipv6_sticky egress nodes pin requests to that account's deterministic IPv6 exit.
+func WithStickyUUID(ctx context.Context, stickyUUID string) context.Context {
+	trimmed := strings.TrimSpace(stickyUUID)
+	if ctx == nil || trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, stickyUUIDContextKey{}, trimmed)
+}
+
+func stickyUUIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	value, _ := ctx.Value(stickyUUIDContextKey{}).(string)
+	return strings.TrimSpace(value)
+}
+
+// StickyUUIDFromContext exposes the non-sensitive IPv6 sticky UUID attached to
+// the context while keeping the context key private.
+func StickyUUIDFromContext(ctx context.Context) string { return stickyUUIDFromContext(ctx) }
 
 // WithCredential passes the stable egress identity of a weakly linked account to Build transport;
 // unlinked accounts retain the existing Provider+ID identity.
@@ -49,9 +91,13 @@ func WithCredential(ctx context.Context, credential accountdomain.Credential) co
 		if provider == "" {
 			provider = accountdomain.ProviderBuild
 		}
-		return WithEgressNode(WithAccount(ctx, string(provider), credential.ID), credential.EgressNodeID)
+		ctx = WithAccount(ctx, string(provider), credential.ID)
+	} else {
+		ctx = WithAccountIdentity(ctx, identity)
 	}
-	return WithEgressNode(WithAccountIdentity(ctx, identity), credential.EgressNodeID)
+	ctx = WithAccountID(ctx, credential.ID)
+	ctx = WithStickyUUID(ctx, credential.StickyProxyUUID)
+	return WithEgressNode(ctx, credential.EgressNodeID)
 }
 
 // WithEgressNode attaches the explicitly assigned node ID for transports that

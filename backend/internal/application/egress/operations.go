@@ -469,8 +469,11 @@ func (s *Service) validateFixedFallbackNode(scope domain.Scope, node domain.Node
 	if !node.Enabled || strings.TrimSpace(node.EncryptedProxyURL) == "" {
 		return fmt.Errorf("%w: 固定回退节点必须启用且配置代理地址", ErrInvalidInput)
 	}
-	if node.ProxyPool {
+	if node.ProxyPool || node.EffectiveProxyMode() == domain.ProxyModePool {
 		return fmt.Errorf("%w: 固定回退节点不能使用代理池模式", ErrInvalidInput)
+	}
+	if node.EffectiveProxyMode() == domain.ProxyModeIPv6Sticky {
+		return fmt.Errorf("%w: 固定回退节点不能使用 IPv6 粘性代理模式", ErrInvalidInput)
 	}
 	if rejectCooldown && node.CooldownUntil != nil && time.Now().UTC().Before(*node.CooldownUntil) {
 		return fmt.Errorf("%w: 固定回退节点正在冷却", ErrInvalidInput)

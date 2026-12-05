@@ -159,6 +159,7 @@ func (h *Handler) Register(router *gin.RouterGroup) {
 	router.POST("/accounts/batch/reset-quota", h.batchResetQuota)
 	router.POST("/accounts/batch/refresh-quotas", h.batchRefreshQuotas)
 	router.POST("/accounts/batch/refresh-tokens", h.batchRefreshTokens)
+	router.POST("/accounts/batch/rotate-sticky-uuid", h.batchRotateStickyUUID)
 	router.POST("/accounts/detect", h.detectBuildAccounts)
 	router.PATCH("/accounts/batch", h.batchUpdate)
 	router.POST("/accounts/deletion-preview", h.previewDeletion)
@@ -169,6 +170,7 @@ func (h *Handler) Register(router *gin.RouterGroup) {
 	router.POST("/accounts/:id/refresh-token", h.refreshToken)
 	router.POST("/accounts/:id/refresh-billing", h.refreshBilling)
 	router.POST("/accounts/:id/refresh-quota", h.refreshWebQuota)
+	router.POST("/accounts/:id/rotate-sticky-uuid", h.rotateStickyUUID)
 }
 
 type updateRequest struct {
@@ -196,6 +198,11 @@ type batchDeleteRequest struct {
 	IDs                 []string `json:"ids" binding:"required"`
 	Provider            string   `json:"provider" binding:"required"`
 	LinkedDeleteTargets []string `json:"linkedDeleteTargets"`
+}
+
+type batchRotateStickyUUIDRequest struct {
+	IDs      []string `json:"ids" binding:"required"`
+	Provider string   `json:"provider" binding:"required"`
 }
 
 type credentialExportRequest struct {
@@ -326,6 +333,7 @@ type accountResponse struct {
 	BuildBotFlagSource         int                     `json:"buildBotFlagSource,omitempty"`
 	EgressNodeID               uint64                  `json:"egressNodeId,omitempty,string"`
 	EgressAssignmentMode       string                  `json:"egressAssignmentMode,omitempty"`
+	StickyProxyUUID            string                  `json:"stickyProxyUuid,omitempty"`
 	ModelSyncFailed            bool                    `json:"modelSyncFailed,omitempty"`
 	Billing                    *billingResponse        `json:"billing,omitempty"`
 	Quota                      quotaResponse           `json:"quota"`
@@ -760,6 +768,30 @@ func (h *Handler) batchRefreshTokens(c *gin.Context) {
 		return
 	}
 	response.Success(c, http.StatusOK, gin.H{"succeeded": succeeded, "failed": failed, "skipped": skipped})
+}
+
+func (h *Handler) batchRotateStickyUUID(c *gin.Context) {
+	var request batchRotateStickyUUIDRequest
+	if c.ShouldBindJSON(&request) != nil {
+		response.Error(c, http.StatusBadRequest, "invalidRequest", "请求参数无效")
+		return
+	}
+	ids, err := parseIDs(request.IDs)
+	if err != nil {
+		response.Error(c, http.StatusBadRequest, "invalidId", err.Error())
+		return
+	}
+	providerValue := accountdomain.Provider(request.Provider)
+	if !providerValue.IsValid() {
+		response.Error(c, http.StatusBadRequest, "invalidProvider", "账号来源无效")
+		return
+	}
+	updated, err := h.service.BatchRotateStickyProxyUUID(c.Request.Context(), providerValue, ids)
+	if err != nil {
+		h.writeServiceError(c, "stickyUuidRotateFailed", err, http.StatusInternalServerError, "批量重置账号 IPv6 粘性代理标识失败")
+		return
+	}
+	response.Success(c, http.StatusOK, gin.H{"updated": updated})
 }
 
 func (h *Handler) get(c *gin.Context) {
@@ -1403,6 +1435,19 @@ func (h *Handler) refreshToken(c *gin.Context) {
 	response.Success(c, http.StatusOK, newAccountResponse(value))
 }
 
+func (h *Handler) rotateStickyUUID(c *gin.Context) {
+	id, ok := pathID(c)
+	if !ok {
+		return
+	}
+	value, err := h.service.RotateStickyProxyUUID(c.Request.Context(), id)
+	if err != nil {
+		h.writeServiceError(c, "stickyUuidRotateFailed", err, http.StatusInternalServerError, "重置账号 IPv6 粘性代理标识失败")
+		return
+	}
+	response.Success(c, http.StatusOK, newAccountResponse(value))
+}
+
 func (h *Handler) acceptWebTerms(c *gin.Context) {
 	id, ok := pathID(c)
 	if !ok {
@@ -1519,6 +1564,7 @@ func newAccountResponse(value accountapp.View) accountResponse {
 		BuildBotFlagSource:         buildBotFlagSourceResponse(c.Provider, value.BuildBotFlagged, value.BuildBotFlagSource),
 		EgressNodeID:               c.EgressNodeID,
 		EgressAssignmentMode:       string(c.EgressAssignmentMode),
+		StickyProxyUUID:            c.StickyProxyUUID,
 		Quota:                      newQuotaResponse(value.Quota), QuotaWindows: make([]quotaWindowResponse, 0, len(value.QuotaWindows)),
 	}
 	for _, linked := range c.LinkedAccounts {

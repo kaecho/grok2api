@@ -89,6 +89,7 @@ type Input struct {
 	Name              string
 	Scope             domain.Scope
 	Enabled           bool
+	ProxyMode         *domain.ProxyMode
 	ProxyPool         *bool
 	AccountCapacity   *int
 	ProxyURL          *string
@@ -121,6 +122,7 @@ type Service struct {
 	repository                  ServiceRepository
 	proxyProfiles               repository.EgressProxyProfileRepository
 	accounts                    AccountBindingRepository
+	stickyBackfiller            StickyUUIDBackfiller
 	qualityLeases               QualityLeaseRepository
 	operations                  OperationsRepository
 	cipher                      *security.Cipher
@@ -135,6 +137,20 @@ type Service struct {
 	assignmentRunning           bool
 	autoAssignMaxNodeShare      float64
 	autoAssignMaxMigrationShare float64
+}
+
+// StickyUUIDBackfiller assigns unique UUIDs to all pool accounts lacking one
+// when IPv6 sticky proxy mode is enabled or started.
+type StickyUUIDBackfiller interface {
+	EnsureAllStickyProxyUUIDs(context.Context) (int64, error)
+}
+
+type ipv6StickyNodeDetector interface {
+	HasEnabledIPv6StickyNode(context.Context) (bool, error)
+}
+
+type proxyProfileModeCheckedUpdater interface {
+	UpdateEgressProxyProfileWithModeCheck(context.Context, domain.ProxyProfile, bool, bool) (domain.ProxyProfile, []uint64, error)
 }
 
 // QualityLeaseRepository is optional and deliberately separate from account
@@ -275,11 +291,59 @@ func NewService(storage ServiceRepository, cipher *security.Cipher, browserUA st
 	}
 	if len(accounts) > 0 {
 		service.accounts = accounts[0]
+		if backfiller, ok := accounts[0].(StickyUUIDBackfiller); ok {
+			service.stickyBackfiller = backfiller
+		}
 		if leases, ok := accounts[0].(QualityLeaseRepository); ok {
 			service.qualityLeases = leases
 		}
 	}
 	return service
+}
+
+func (s *Service) SetStickyUUIDBackfiller(value StickyUUIDBackfiller) {
+	s.mu.Lock()
+	s.stickyBackfiller = value
+	s.mu.Unlock()
+}
+
+func (s *Service) ensureStickyUUIDs(ctx context.Context) (int64, error) {
+	s.mu.RLock()
+	backfiller := s.stickyBackfiller
+	s.mu.RUnlock()
+	if backfiller == nil {
+		return 0, nil
+	}
+	return backfiller.EnsureAllStickyProxyUUIDs(ctx)
+}
+
+// EnsureStickyUUIDsIfActive backfills missing sticky proxy UUIDs across all
+// account pools when at least one enabled ipv6_sticky egress node exists.
+func (s *Service) EnsureStickyUUIDsIfActive(ctx context.Context) (int64, error) {
+	active, err := s.hasEnabledIPv6StickyNode(ctx)
+	if err != nil || !active {
+		return 0, err
+	}
+	return s.ensureStickyUUIDs(ctx)
+}
+
+func (s *Service) hasEnabledIPv6StickyNode(ctx context.Context) (bool, error) {
+	if s == nil || s.repository == nil {
+		return false, nil
+	}
+	if detector, ok := s.repository.(ipv6StickyNodeDetector); ok {
+		return detector.HasEnabledIPv6StickyNode(ctx)
+	}
+	nodes, err := s.repository.ListEgressNodes(ctx, "", repository.SortQuery{})
+	if err != nil {
+		return false, err
+	}
+	for _, node := range nodes {
+		if node.Enabled && node.EffectiveProxyMode() == domain.ProxyModeIPv6Sticky {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (s *Service) ListQualityLeases(ctx context.Context, limit int, cursor *accountdomain.EgressLeaseBlockCursor) ([]accountdomain.EgressLeaseBlock, error) {
@@ -479,64 +543,91 @@ func validListValue(value string, allowed ...string) bool {
 }
 
 func (s *Service) Create(ctx context.Context, input Input) (domain.PublicNode, error) {
+	created, _, err := s.CreateWithBackfill(ctx, input)
+	return created, err
+}
+
+func (s *Service) CreateWithBackfill(ctx context.Context, input Input) (domain.PublicNode, int64, error) {
 	var err error
 	input, err = s.resolveProxyProfile(ctx, 0, input)
 	if err != nil {
-		return domain.PublicNode{}, err
+		return domain.PublicNode{}, 0, err
 	}
 	value, err := s.applyInput(domain.Node{}, input, true)
 	if err != nil {
-		return domain.PublicNode{}, err
+		return domain.PublicNode{}, 0, err
 	}
 	created, err := s.repository.CreateEgressNode(ctx, value)
 	if errors.Is(err, repository.ErrEgressProxyProfileNotFound) {
-		return domain.PublicNode{}, ErrProxyProfileNotFound
+		return domain.PublicNode{}, 0, ErrProxyProfileNotFound
 	}
-	if err == nil {
-		s.forgetClearance(created.ID)
+	if err != nil {
+		return domain.PublicNode{}, 0, err
 	}
-	return s.publicNode(created), err
+	s.forgetClearance(created.ID)
+	var backfilled int64
+	if created.Enabled && created.EffectiveProxyMode() == domain.ProxyModeIPv6Sticky {
+		backfilled, err = s.ensureStickyUUIDs(ctx)
+		if err != nil {
+			return s.publicNode(created), backfilled, err
+		}
+	}
+	return s.publicNode(created), backfilled, nil
 }
 
 func (s *Service) Update(ctx context.Context, id uint64, input Input) (domain.PublicNode, error) {
+	updated, _, err := s.UpdateWithBackfill(ctx, id, input)
+	return updated, err
+}
+
+func (s *Service) UpdateWithBackfill(ctx context.Context, id uint64, input Input) (domain.PublicNode, int64, error) {
 	value, err := s.repository.GetEgressNode(ctx, id)
 	if errors.Is(err, repository.ErrNotFound) {
-		return domain.PublicNode{}, ErrNotFound
+		return domain.PublicNode{}, 0, ErrNotFound
 	}
 	if err != nil {
-		return domain.PublicNode{}, err
+		return domain.PublicNode{}, 0, err
 	}
 	input, err = s.resolveProxyProfile(ctx, value.ProxyProfileID, input)
 	if err != nil {
-		return domain.PublicNode{}, err
+		return domain.PublicNode{}, 0, err
 	}
 	previousScope := value.Scope
+	previousMode := value.EffectiveProxyMode()
 	previousProxyURL := value.EncryptedProxyURL
 	value, err = s.applyInput(value, input, false)
 	if err != nil {
-		return domain.PublicNode{}, err
+		return domain.PublicNode{}, 0, err
 	}
 	if err := s.validateFallbackNodeUpdate(ctx, value); err != nil {
-		return domain.PublicNode{}, err
+		return domain.PublicNode{}, 0, err
 	}
 	if previousScope != value.Scope {
 		if err := s.validateNodeBindingScope(ctx, value.ID, value.Scope); err != nil {
-			return domain.PublicNode{}, err
+			return domain.PublicNode{}, 0, err
 		}
 	}
 	updated, err := s.repository.UpdateEgressNode(ctx, value)
 	if errors.Is(err, repository.ErrEgressProxyProfileNotFound) {
-		return domain.PublicNode{}, ErrProxyProfileNotFound
+		return domain.PublicNode{}, 0, ErrProxyProfileNotFound
 	}
-	if err == nil {
-		s.forgetClearance(updated.ID)
-		if !updated.Enabled || previousScope != updated.Scope || previousProxyURL != updated.EncryptedProxyURL {
-			if clearErr := s.clearQualityLeasesForNodes(ctx, []uint64{updated.ID}); clearErr != nil {
-				return s.publicNode(updated), clearErr
-			}
+	if err != nil {
+		return domain.PublicNode{}, 0, err
+	}
+	s.forgetClearance(updated.ID)
+	if !updated.Enabled || previousScope != updated.Scope || previousMode != updated.EffectiveProxyMode() || previousProxyURL != updated.EncryptedProxyURL {
+		if clearErr := s.clearQualityLeasesForNodes(ctx, []uint64{updated.ID}); clearErr != nil {
+			return s.publicNode(updated), 0, clearErr
 		}
 	}
-	return s.publicNode(updated), err
+	var backfilled int64
+	if updated.Enabled && updated.EffectiveProxyMode() == domain.ProxyModeIPv6Sticky {
+		backfilled, err = s.ensureStickyUUIDs(ctx)
+		if err != nil {
+			return s.publicNode(updated), backfilled, err
+		}
+	}
+	return s.publicNode(updated), backfilled, nil
 }
 
 // ProxyURL returns one administrator-selected secret without placing it in
@@ -643,9 +734,34 @@ func (s *Service) UpdateProxyProfile(ctx context.Context, id uint64, input Proxy
 			}
 		}
 	}
-	updated, nodeIDs, err := s.proxyProfiles.UpdateEgressProxyProfile(ctx, current, proxyChanged)
+	ipv6StickyCompatible := true
+	if proxyChanged {
+		_, stickyErr := ValidateIPv6StickyProxyURL(proxyURL)
+		ipv6StickyCompatible = stickyErr == nil
+	}
+	var updated domain.ProxyProfile
+	var nodeIDs []uint64
+	if checked, ok := s.proxyProfiles.(proxyProfileModeCheckedUpdater); ok {
+		updated, nodeIDs, err = checked.UpdateEgressProxyProfileWithModeCheck(ctx, current, proxyChanged, ipv6StickyCompatible)
+	} else {
+		if proxyChanged && !ipv6StickyCompatible && s.repository != nil {
+			nodes, listErr := s.repository.ListEgressNodes(ctx, "", repository.SortQuery{})
+			if listErr != nil {
+				return domain.PublicProxyProfile{}, listErr
+			}
+			for _, node := range nodes {
+				if node.ProxyProfileID == id && node.EffectiveProxyMode() == domain.ProxyModeIPv6Sticky {
+					return domain.PublicProxyProfile{}, fmt.Errorf("%w: 该共享代理配置已绑定 IPv6 粘性代理节点，仅支持带认证的 SOCKS5 代理地址", ErrInvalidIPv6StickyProxy)
+				}
+			}
+		}
+		updated, nodeIDs, err = s.proxyProfiles.UpdateEgressProxyProfile(ctx, current, proxyChanged)
+	}
 	if errors.Is(err, repository.ErrNotFound) {
 		return domain.PublicProxyProfile{}, ErrProxyProfileNotFound
+	}
+	if errors.Is(err, repository.ErrEgressProxyProfileIPv6StickyIncompatible) {
+		return domain.PublicProxyProfile{}, fmt.Errorf("%w: 该共享代理配置已绑定 IPv6 粘性代理节点，仅支持带认证的 SOCKS5 代理地址", ErrInvalidIPv6StickyProxy)
 	}
 	if err != nil {
 		return domain.PublicProxyProfile{}, err
@@ -796,9 +912,14 @@ func (s *Service) validateFallbackNodeUpdateWithConfig(node domain.Node, config 
 // UpdateManyEnabled changes only the scheduling state, leaving proxy secrets,
 // health, probes, and account bindings untouched.
 func (s *Service) UpdateManyEnabled(ctx context.Context, nodeIDs []uint64, enabled bool) (int, error) {
+	updated, _, err := s.UpdateManyEnabledWithBackfill(ctx, nodeIDs, enabled)
+	return updated, err
+}
+
+func (s *Service) UpdateManyEnabledWithBackfill(ctx context.Context, nodeIDs []uint64, enabled bool) (int, int64, error) {
 	ids := uniqueIDs(nodeIDs)
 	if len(ids) == 0 {
-		return 0, fmt.Errorf("%w: 代理节点参数无效", ErrInvalidInput)
+		return 0, 0, fmt.Errorf("%w: 代理节点参数无效", ErrInvalidInput)
 	}
 
 	// Disabling a fixed fallback would make the persisted routing policy
@@ -807,7 +928,7 @@ func (s *Service) UpdateManyEnabled(ctx context.Context, nodeIDs []uint64, enabl
 	if !enabled && s.operations != nil {
 		config, err := s.operations.GetEgressOperationsConfig(ctx)
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		selected := make(map[uint64]struct{}, len(ids))
 		for _, id := range ids {
@@ -828,11 +949,11 @@ func (s *Service) UpdateManyEnabled(ctx context.Context, nodeIDs []uint64, enabl
 				continue
 			}
 			if err != nil {
-				return 0, err
+				return 0, 0, err
 			}
 			node.Enabled = false
 			if err := s.validateFallbackNodeUpdateWithConfig(node, config); err != nil {
-				return 0, err
+				return 0, 0, err
 			}
 		}
 	}
@@ -840,20 +961,26 @@ func (s *Service) UpdateManyEnabled(ctx context.Context, nodeIDs []uint64, enabl
 	if batch, ok := s.repository.(BatchNodeEnabledUpdater); ok {
 		updated, err := batch.UpdateEgressNodesEnabled(ctx, ids, enabled)
 		if errors.Is(err, repository.ErrEgressFallbackInUse) {
-			return 0, fmt.Errorf("%w: 固定回退节点不能被批量禁用", ErrInvalidInput)
+			return 0, 0, fmt.Errorf("%w: 固定回退节点不能被批量禁用", ErrInvalidInput)
 		}
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
+		var backfilled int64
 		if updated > 0 {
 			s.forgetClearances(ids)
 			if !enabled {
 				if clearErr := s.clearQualityLeasesForNodes(ctx, ids); clearErr != nil {
-					return updated, clearErr
+					return updated, 0, clearErr
+				}
+			} else {
+				backfilled, err = s.EnsureStickyUUIDsIfActive(ctx)
+				if err != nil {
+					return updated, backfilled, err
 				}
 			}
 		}
-		return updated, nil
+		return updated, backfilled, nil
 	}
 
 	updated := 0
@@ -863,24 +990,31 @@ func (s *Service) UpdateManyEnabled(ctx context.Context, nodeIDs []uint64, enabl
 			continue
 		}
 		if err != nil {
-			return updated, err
+			return updated, 0, err
 		}
 		if node.Enabled == enabled {
 			continue
 		}
 		node.Enabled = enabled
 		if _, err := s.repository.UpdateEgressNode(ctx, node); err != nil {
-			return updated, err
+			return updated, 0, err
 		}
 		s.forgetClearance(id)
 		updated++
 	}
+	var backfilled int64
 	if !enabled && updated > 0 {
 		if err := s.clearQualityLeasesForNodes(ctx, ids); err != nil {
-			return updated, err
+			return updated, 0, err
+		}
+	} else if enabled && updated > 0 {
+		var backfillErr error
+		backfilled, backfillErr = s.EnsureStickyUUIDsIfActive(ctx)
+		if backfillErr != nil {
+			return updated, backfilled, backfillErr
 		}
 	}
-	return updated, nil
+	return updated, backfilled, nil
 }
 
 func (s *Service) clearQualityLeasesForNodes(ctx context.Context, nodeIDs []uint64) error {
@@ -1152,12 +1286,31 @@ func (s *Service) forgetClearances(ids []uint64) {
 }
 
 func (s *Service) applyInput(value domain.Node, input Input, create bool) (domain.Node, error) {
-	proxyPool := value.ProxyPool
-	if input.ProxyPool != nil {
-		proxyPool = *input.ProxyPool
+	currentMode := value.EffectiveProxyMode()
+	proxyMode := currentMode
+	if input.ProxyMode != nil && *input.ProxyMode != "" {
+		if !input.ProxyMode.IsValid() {
+			return domain.Node{}, fmt.Errorf("%w: 代理模式必须是 standard、proxy_pool 或 ipv6_sticky", ErrInvalidInput)
+		}
+		proxyMode = *input.ProxyMode
+	} else if input.ProxyPool != nil {
+		if *input.ProxyPool {
+			proxyMode = domain.ProxyModePool
+		} else {
+			proxyMode = domain.ProxyModeStandard
+		}
+	} else if create {
+		proxyMode = domain.ProxyModeStandard
 	}
+	if input.ClearProxyURL {
+		if input.ProxyMode != nil && *input.ProxyMode == domain.ProxyModeIPv6Sticky {
+			return domain.Node{}, fmt.Errorf("%w: IPv6 粘性代理模式必须配置 SOCKS5 代理地址", ErrInvalidIPv6StickyProxy)
+		}
+		proxyMode = domain.ProxyModeStandard
+	}
+	proxyPool := proxyMode == domain.ProxyModePool
 	profileChanged := input.ProxyProfileID != nil && value.ProxyProfileID != *input.ProxyProfileID
-	configurationChanged := create || value.Scope != input.Scope || value.ProxyPool != proxyPool || (!value.Enabled && input.Enabled) || input.ClearProxyURL || input.ProxyURL != nil || profileChanged
+	configurationChanged := create || value.Scope != input.Scope || currentMode != proxyMode || (!value.Enabled && input.Enabled) || input.ClearProxyURL || input.ProxyURL != nil || profileChanged
 	name := strings.TrimSpace(input.Name)
 	if name == "" || len(name) > 160 {
 		return domain.Node{}, fmt.Errorf("%w: 名称必须在 1 到 160 个字符之间", ErrInvalidInput)
@@ -1165,7 +1318,7 @@ func (s *Service) applyInput(value domain.Node, input Input, create bool) (domai
 	if !validListScope(input.Scope) || input.Scope == "" {
 		return domain.Node{}, fmt.Errorf("%w: scope 必须是 grok_build、grok_web、grok_console、grok_web_asset 或 grok_console_asset", ErrInvalidInput)
 	}
-	value.Name, value.Scope, value.Enabled, value.ProxyPool = name, input.Scope, input.Enabled, proxyPool
+	value.Name, value.Scope, value.Enabled, value.ProxyMode, value.ProxyPool = name, input.Scope, input.Enabled, proxyMode, proxyPool
 	if input.AccountCapacity != nil {
 		if *input.AccountCapacity < 0 || *input.AccountCapacity > 100000 {
 			return domain.Node{}, fmt.Errorf("%w: 每个代理的账号容量必须在 0 到 100000 之间", ErrInvalidInput)
@@ -1194,23 +1347,49 @@ func (s *Service) applyInput(value domain.Node, input Input, create bool) (domai
 	} else if input.ClearProxyURL || input.ProxyURL != nil {
 		value.ProxyProfileID = 0
 	}
+	effectiveProxyURL := ""
 	if input.ClearProxyURL {
 		value.EncryptedProxyURL = ""
+		value.ProxyMode = domain.ProxyModeStandard
 		value.ProxyPool = false
 	} else if input.ProxyURL != nil {
 		normalized, err := NormalizeProxyURL(*input.ProxyURL)
 		if err != nil {
+			if value.ProxyMode == domain.ProxyModeIPv6Sticky {
+				return domain.Node{}, fmt.Errorf("%w: %v", ErrInvalidIPv6StickyProxy, err)
+			}
 			return domain.Node{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 		}
+		effectiveProxyURL = normalized
 		if normalized != "" {
 			value.EncryptedProxyURL, err = s.cipher.Encrypt(normalized)
 			if err != nil {
 				return domain.Node{}, err
 			}
+		} else if value.ProxyMode == domain.ProxyModeIPv6Sticky {
+			return domain.Node{}, fmt.Errorf("%w: IPv6 粘性代理模式必须配置 SOCKS5 代理地址", ErrInvalidIPv6StickyProxy)
 		}
 	}
-	if value.ProxyPool && strings.TrimSpace(value.EncryptedProxyURL) == "" {
+	if value.ProxyMode == domain.ProxyModePool && strings.TrimSpace(value.EncryptedProxyURL) == "" {
 		return domain.Node{}, fmt.Errorf("%w: 代理池模式需要配置代理地址", ErrInvalidInput)
+	}
+	if value.ProxyMode == domain.ProxyModeIPv6Sticky {
+		if strings.TrimSpace(value.EncryptedProxyURL) == "" {
+			return domain.Node{}, fmt.Errorf("%w: IPv6 粘性代理模式必须配置 SOCKS5 代理地址", ErrInvalidIPv6StickyProxy)
+		}
+		if effectiveProxyURL == "" {
+			if s.cipher == nil {
+				return domain.Node{}, fmt.Errorf("%w: 无法校验 IPv6 粘性代理配置", ErrInvalidIPv6StickyProxy)
+			}
+			decrypted, decryptErr := s.cipher.Decrypt(value.EncryptedProxyURL)
+			if decryptErr != nil {
+				return domain.Node{}, fmt.Errorf("%w: 无法读取代理地址", ErrInvalidIPv6StickyProxy)
+			}
+			effectiveProxyURL = decrypted
+		}
+		if _, stickyErr := ValidateIPv6StickyProxyURL(effectiveProxyURL); stickyErr != nil {
+			return domain.Node{}, stickyErr
+		}
 	}
 	if input.Scope == domain.ScopeBuild || input.Scope == domain.ScopeConsoleAsset {
 		value.EncryptedCloudflareCookie = ""
@@ -1256,16 +1435,19 @@ func (s *Service) publicNode(value domain.Node) domain.PublicNode {
 	if value.Scope == domain.ScopeBuild {
 		userAgent = ""
 	}
-	proxyDisplay, proxyFingerprint, accountBoundProxy := s.proxyMetadata(value.EncryptedProxyURL)
-	proxyPool := value.ProxyPool || accountBoundProxy
+	proxyMode := value.EffectiveProxyMode()
+	proxyDisplay, proxyFingerprint, resinAccountBound := s.proxyMetadata(value.EncryptedProxyURL)
+	accountBoundProxy := proxyMode == domain.ProxyModeIPv6Sticky || resinAccountBound
+	proxyPool := proxyMode == domain.ProxyModePool || (proxyMode == domain.ProxyModeStandard && resinAccountBound)
 	health, failureCount, cooldownUntil, lastError := value.Health, value.FailureCount, value.CooldownUntil, value.LastError
-	if proxyPool {
+	if proxyPool || proxyMode == domain.ProxyModeIPv6Sticky {
 		health, failureCount, cooldownUntil, lastError = 1, 0, nil, ""
 	}
 	return domain.PublicNode{
 		ID: value.ID, Name: value.Name, Scope: value.Scope, Enabled: value.Enabled,
 		ProxyConfigured: value.EncryptedProxyURL != "", ProxyDisplay: proxyDisplay, ProxyFingerprint: proxyFingerprint,
 		UserAgent: userAgent, CookieConfigured: value.EncryptedCloudflareCookie != "",
+		ProxyMode:         proxyMode,
 		ProxyPool:         proxyPool,
 		SourceID:          value.SourceID,
 		AccountCapacity:   value.AccountCapacity,
@@ -1328,6 +1510,9 @@ func ProxyDisplay(proxyURL string) string {
 }
 
 func (s *Service) accountBoundProxy(value domain.Node) bool {
+	if value.EffectiveProxyMode() == domain.ProxyModeIPv6Sticky {
+		return true
+	}
 	if s == nil || s.cipher == nil || strings.TrimSpace(value.EncryptedProxyURL) == "" {
 		return false
 	}

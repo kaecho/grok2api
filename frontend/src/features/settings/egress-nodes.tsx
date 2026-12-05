@@ -17,11 +17,13 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableActionCell, TableActionHead, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { EgressAutomation, EgressSources } from "@/features/settings/egress-operations";
+import { validIPv6StickyProxyURL } from "@/features/settings/egress-proxy-mode";
 import { EgressProxyProfiles } from "@/features/settings/egress-proxy-profiles";
-import { cleanupUnhealthyEgressNodes, createEgressNode, deleteEgressNode, deleteEgressNodes, getEgressNodeProxyURL, getEgressProxyProfile, importEgressText, listEgressProxyProfiles, listEgressNodes, previewUnhealthyEgressNodes, refreshEgressClearance, testEgressNode, updateEgressNode, updateEgressNodesEnabled, type ClearanceMode, type EgressIPProbeDTO, type EgressNodeDTO, type EgressNodeInput, type EgressScope } from "@/features/settings/settings-api";
+import { cleanupUnhealthyEgressNodes, createEgressNode, deleteEgressNode, deleteEgressNodes, getEgressNodeProxyURL, getEgressProxyProfile, importEgressText, listEgressProxyProfiles, listEgressNodes, previewUnhealthyEgressNodes, refreshEgressClearance, testEgressNode, updateEgressNode, updateEgressNodesEnabled, type ClearanceMode, type EgressIPProbeDTO, type EgressNodeDTO, type EgressNodeInput, type EgressProxyMode, type EgressScope } from "@/features/settings/settings-api";
 import { ErrorState, TableLoadingRow } from "@/shared/components/data-state";
 import { DataTableShell } from "@/shared/components/data-table-shell";
 import { DataTableFilters } from "@/shared/components/data-table-filters";
@@ -32,7 +34,7 @@ import { useDebouncedValue } from "@/shared/hooks/use-debounced-value";
 import { cn } from "@/shared/lib/cn";
 import { nextTableSort, type SortOrder, type TableSort } from "@/shared/lib/table-sort";
 
-const emptyInput: EgressNodeInput = { name: "", scope: "grok_build", enabled: true, proxyPool: false, accountCapacity: 0, proxyURL: "", userAgent: "", cloudflareCookies: "" };
+const emptyInput: EgressNodeInput = { name: "", scope: "grok_build", enabled: true, proxyMode: "standard", proxyPool: false, accountCapacity: 0, proxyURL: "", userAgent: "", cloudflareCookies: "" };
 type ImportForm = { name: string; scope: EgressScope; accountCapacity: number; content: string };
 const emptyImport: ImportForm = { name: "", scope: "grok_build", accountCapacity: 0, content: "" };
 
@@ -71,15 +73,29 @@ export function EgressNodes({ title, clearanceMode }: { title: string; clearance
   const save = useMutation({
     mutationFn: () => {
       const normalizedProxyURL = form.proxyURL?.trim() || "";
-      const input = {
+      const input: EgressNodeInput = {
         ...form,
+        proxyMode: form.proxyMode,
+        proxyPool: form.proxyMode === "proxy_pool",
         proxyURL: normalizedProxyURL && (!editing || normalizedProxyURL !== revealedProxyURL) ? normalizedProxyURL : undefined,
         userAgent: form.scope === "grok_build" ? "" : form.userAgent,
         cloudflareCookies: form.scope === "grok_build" ? undefined : form.cloudflareCookies?.trim() || undefined,
       };
       return editing ? updateEgressNode(editing.id, input) : createEgressNode(input);
     },
-    onSuccess: () => { void queryClient.invalidateQueries({ queryKey: ["egress-nodes"] }); void queryClient.invalidateQueries({ queryKey: ["egress-proxy-profiles"] }); setEditing(undefined); toast.success(t("settings.egress.saved")); },
+    onSuccess: (savedNode) => {
+      void queryClient.invalidateQueries({ queryKey: ["egress-nodes"] });
+      void queryClient.invalidateQueries({ queryKey: ["egress-proxy-profiles"] });
+      if (savedNode.proxyMode === "ipv6_sticky" || (savedNode.backfilledUuids ?? 0) > 0) {
+        void queryClient.invalidateQueries({ queryKey: ["accounts"] });
+      }
+      setEditing(undefined);
+      if ((savedNode.backfilledUuids ?? 0) > 0) {
+        toast.success(t("settings.egress.savedWithStickyBackfill", { count: savedNode.backfilledUuids }));
+      } else {
+        toast.success(t("settings.egress.saved"));
+      }
+    },
     onError: (error) => showError(error, t("settings.egress.operationFailed")),
   });
   const revealProxy = useMutation({
@@ -132,6 +148,11 @@ export function EgressNodes({ title, clearanceMode }: { title: string; clearance
     onSuccess: (value, enabled) => {
       setSelected(new Map());
       void queryClient.invalidateQueries({ queryKey: ["egress-nodes"] });
+      if (enabled && (value.backfilledUuids ?? 0) > 0) {
+        void queryClient.invalidateQueries({ queryKey: ["accounts"] });
+        toast.success(t("settings.egress.batchEnabledWithStickyBackfill", { updated: value.updated, count: value.backfilledUuids }));
+        return;
+      }
       toast.success(t(enabled ? "settings.egress.batchEnabled" : "settings.egress.batchDisabled", value));
     },
     onError: (error) => showError(error, t("settings.egress.operationFailed")),
@@ -181,7 +202,7 @@ export function EgressNodes({ title, clearanceMode }: { title: string; clearance
   }
 
   function openEdit(node: EgressNodeDTO) {
-    setForm({ name: node.name, scope: node.scope, enabled: node.enabled, proxyPool: node.proxyPool, accountCapacity: node.accountCapacity, proxyProfileId: node.proxyProfileId, userAgent: node.scope === "grok_build" ? "" : node.userAgent, proxyURL: "", cloudflareCookies: "" });
+    setForm({ name: node.name, scope: node.scope, enabled: node.enabled, proxyMode: node.proxyMode, proxyPool: node.proxyMode === "proxy_pool", accountCapacity: node.accountCapacity, proxyProfileId: node.proxyProfileId, userAgent: node.scope === "grok_build" ? "" : node.userAgent, proxyURL: "", cloudflareCookies: "" });
     setProxyVisible(false);
     setRevealedProxyURL("");
     setEditing(node);
@@ -239,6 +260,13 @@ export function EgressNodes({ title, clearanceMode }: { title: string; clearance
   const selectedSourceNodes = selectedNodes.filter((node) => node.sourceId).length;
   const batchPending = removeMany.isPending || updateManyEnabled.isPending;
   const hasActiveFilters = Boolean(debouncedSearch || scopeFilter || enabledFilter || probeFilter || assignmentFilter);
+  const hasProxyProfile = Boolean(form.proxyProfileId && form.proxyProfileId !== "0");
+  const trimmedProxyURL = form.proxyURL?.trim() ?? "";
+  const keepsExistingManualProxy = Boolean(editing?.proxyConfigured && (!editing.proxyProfileId || form.proxyProfileId !== "0"));
+  const hasConfiguredProxy = Boolean(keepsExistingManualProxy || trimmedProxyURL || hasProxyProfile);
+  const ipv6StickyProxyMissing = form.proxyMode === "ipv6_sticky" && !hasConfiguredProxy;
+  const ipv6StickyProxyInvalid = form.proxyMode === "ipv6_sticky" && !hasProxyProfile && Boolean(trimmedProxyURL) && !validIPv6StickyProxyURL(trimmedProxyURL);
+  const proxyPoolMissing = form.proxyMode === "proxy_pool" && !hasConfiguredProxy;
 
   return (
     <div className="space-y-8">
@@ -320,7 +348,16 @@ export function EgressNodes({ title, clearanceMode }: { title: string; clearance
                 </TableCell>
                 <TableCell className="text-center"><Badge variant="secondary" className="text-[10px]">{scopeLabel(node.scope)}</Badge></TableCell>
                 <TableCell>
-                  {node.proxyConfigured ? <div className="min-w-0" title={`${node.proxyDisplay || t("settings.egress.configured")} · ${node.proxyProfileName || node.proxyFingerprint || ""}`}><p className="truncate text-xs font-medium">{node.proxyDisplay || t("settings.egress.configured")}</p>{node.proxyProfileId ? <p className="truncate text-[10px] text-muted-foreground">{node.proxyProfileName || `#${node.proxyFingerprint}`}</p> : node.proxyFingerprint ? <p className="font-mono text-[10px] text-muted-foreground">#{node.proxyFingerprint}</p> : null}</div> : <Badge variant="outline" className="text-[10px] text-muted-foreground">{t("settings.egress.direct")}</Badge>}
+                  {node.proxyConfigured ? (
+                    <div className="min-w-0" title={`${node.proxyDisplay || t("settings.egress.configured")} · ${node.proxyProfileName || node.proxyFingerprint || ""}`}>
+                      <p className="truncate text-xs font-medium">{node.proxyDisplay || t("settings.egress.configured")}</p>
+                      <div className="mt-0.5 flex min-w-0 items-center gap-1.5">
+                        {node.proxyMode === "ipv6_sticky" ? <Badge variant="outline" className="h-4 shrink-0 border-sky-500/40 px-1 text-[10px] font-normal text-sky-700 dark:text-sky-300">{t("settings.egress.proxyModeIPv6StickyShort")}</Badge> : null}
+                        {node.proxyMode === "proxy_pool" ? <Badge variant="secondary" className="h-4 shrink-0 px-1 text-[10px] font-normal">{t("settings.egress.proxyModePoolShort")}</Badge> : null}
+                        {node.proxyProfileId ? <p className="truncate text-[10px] text-muted-foreground">{node.proxyProfileName || `#${node.proxyFingerprint}`}</p> : node.proxyFingerprint ? <p className="truncate font-mono text-[10px] text-muted-foreground">#{node.proxyFingerprint}</p> : null}
+                      </div>
+                    </div>
+                  ) : <Badge variant="outline" className="text-[10px] text-muted-foreground">{t("settings.egress.direct")}</Badge>}
                 </TableCell>
                 <TableCell className="text-center"><ClearanceBadge node={node} clearanceMode={clearanceMode} /></TableCell>
                 <TableCell className="text-center text-xs tabular-nums"><span className="font-medium">{node.assignedAccountCount}</span>{node.accountCapacity > 0 ? <span className="text-muted-foreground"> / {node.accountCapacity}</span> : null}</TableCell>
@@ -435,8 +472,24 @@ export function EgressNodes({ title, clearanceMode }: { title: string; clearance
                 </Badge>
               </div>
             ) : null}
+            <Field
+              label={t("settings.egress.proxyMode")}
+              controlId="egress-proxy-mode"
+              description={t(form.proxyMode === "ipv6_sticky" ? "settings.egress.proxyModeIPv6StickyHelp" : form.proxyMode === "proxy_pool" ? "settings.egress.proxyModePoolHelp" : "settings.egress.proxyModeStandardHelp")}
+            >
+              <Tabs value={form.proxyMode} onValueChange={(value) => {
+                const proxyMode = value as EgressProxyMode;
+                setForm({ ...form, proxyMode, proxyPool: proxyMode === "proxy_pool" });
+              }}>
+                <TabsList id="egress-proxy-mode" className="grid w-full grid-cols-3 bg-muted/55">
+                  <TabsTrigger value="standard" className="font-normal">{t("settings.egress.proxyModeStandard")}</TabsTrigger>
+                  <TabsTrigger value="proxy_pool" className="font-normal">{t("settings.egress.proxyModePool")}</TabsTrigger>
+                  <TabsTrigger value="ipv6_sticky" className="font-normal">{t("settings.egress.proxyModeIPv6Sticky")}</TabsTrigger>
+                </TabsList>
+              </Tabs>
+            </Field>
             {!editing?.sourceId ? <Field label={t("egressProxyProfiles.assignment")} controlId="egress-proxy-profile" help={t("egressProxyProfiles.assignmentHelp")}>
-              <ProxyProfilePicker value={form.proxyProfileId && form.proxyProfileId !== "0" ? form.proxyProfileId : "manual"} onChange={(value) => {
+              <ProxyProfilePicker value={hasProxyProfile ? form.proxyProfileId! : "manual"} onChange={(value) => {
                 setProxyVisible(false);
                 setRevealedProxyURL("");
                 setForm({ ...form, proxyProfileId: value === "manual" ? (editing?.proxyProfileId ? "0" : undefined) : value, proxyURL: "" });
@@ -444,23 +497,17 @@ export function EgressNodes({ title, clearanceMode }: { title: string; clearance
             </Field> : null}
             <Field label={t("settings.egress.proxyURL")} controlId="egress-proxy" help={t("settings.egress.proxyProtocols")}>
               <div className="flex gap-2">
-              <Input id="egress-proxy" type={proxyVisible ? "text" : "password"} autoComplete="new-password" disabled={Boolean(form.proxyProfileId && form.proxyProfileId !== "0")} placeholder={form.proxyProfileId && form.proxyProfileId !== "0" ? t("egressProxyProfiles.managedByProfile") : editing?.proxyConfigured ? t("settings.egress.keepConfigured") : "socks5h://user:pass@host:port"} value={form.proxyURL} onChange={(event) => {
+              <Input id="egress-proxy" type={proxyVisible ? "text" : "password"} autoComplete="new-password" aria-invalid={ipv6StickyProxyInvalid} disabled={hasProxyProfile} placeholder={hasProxyProfile ? t("egressProxyProfiles.managedByProfile") : editing?.proxyConfigured ? t("settings.egress.keepConfigured") : form.proxyMode === "ipv6_sticky" ? "socks5://user-sticky:pass@host:1080" : "socks5h://user:pass@host:port"} value={form.proxyURL} onChange={(event) => {
                 const proxyURL = event.target.value;
-                setForm({ ...form, proxyURL, proxyProfileId: editing?.proxyProfileId ? "0" : undefined, proxyPool: editing?.proxyConfigured || proxyURL.trim() ? form.proxyPool : false });
+                setForm({ ...form, proxyURL, proxyProfileId: editing?.proxyProfileId ? "0" : undefined });
               }} />
-              {editing?.proxyConfigured ? <Button type="button" variant="outline" size="icon" className="shrink-0" disabled={revealProxy.isPending || Boolean(form.proxyProfileId && form.proxyProfileId !== "0")} aria-label={t(proxyVisible ? "egressProxyProfiles.hide" : "egressProxyProfiles.reveal")} onClick={() => {
+              {editing?.proxyConfigured ? <Button type="button" variant="outline" size="icon" className="shrink-0" disabled={revealProxy.isPending || hasProxyProfile} aria-label={t(proxyVisible ? "egressProxyProfiles.hide" : "egressProxyProfiles.reveal")} onClick={() => {
                 if (revealedProxyURL) setProxyVisible((visible) => !visible);
                 else revealProxy.mutate();
               }}>{revealProxy.isPending ? <Spinner /> : proxyVisible ? <EyeOff /> : <Eye />}</Button> : null}
               </div>
+              {ipv6StickyProxyInvalid ? <p className="text-xs text-destructive">{t("settings.egress.invalidIPv6StickyProxy")}</p> : ipv6StickyProxyMissing ? <p className="text-xs text-muted-foreground">{t("settings.egress.ipv6StickyProxyRequired")}</p> : proxyPoolMissing ? <p className="text-xs text-muted-foreground">{t("settings.egress.proxyPoolProxyRequired")}</p> : null}
             </Field>
-            <div className="flex items-start justify-between gap-4 rounded-md bg-muted/45 px-3 py-2.5">
-              <div className="space-y-1">
-                <Label htmlFor="egress-proxy-pool">{t("settings.egress.proxyPool")}</Label>
-                <p className="max-w-[390px] text-xs leading-5 text-muted-foreground">{t("settings.egress.proxyPoolHelp")}</p>
-              </div>
-              <Switch id="egress-proxy-pool" className="mt-0.5" checked={form.proxyPool} disabled={!editing?.proxyConfigured && !form.proxyURL?.trim() && !form.proxyProfileId} onCheckedChange={(proxyPool) => setForm({ ...form, proxyPool })} />
-            </div>
             {form.scope !== "grok_build" && (clearanceMode === "manual" || form.scope === "grok_console_asset") ? (
               <Field label={t("settings.egress.userAgent")} controlId="egress-user-agent">
                 <Input id="egress-user-agent" value={form.userAgent} onChange={(event) => setForm({ ...form, userAgent: event.target.value })} />
@@ -473,7 +520,7 @@ export function EgressNodes({ title, clearanceMode }: { title: string; clearance
             ) : null}
             <DialogFooter>
               <Button type="button" variant="secondary" size="sm" onClick={() => setEditing(undefined)}>{t("common.cancel")}</Button>
-              <Button type="submit" size="sm" disabled={!form.name.trim() || save.isPending}>{save.isPending ? <Spinner /> : null}{t("common.save")}</Button>
+              <Button type="submit" size="sm" disabled={!form.name.trim() || save.isPending || ipv6StickyProxyInvalid || ipv6StickyProxyMissing || proxyPoolMissing}>{save.isPending ? <Spinner /> : null}{t("common.save")}</Button>
             </DialogFooter>
           </form>
         </DialogContent>
@@ -614,11 +661,12 @@ function ErrorTooltip({ message }: { message: string }) {
 function ClearanceBadge({ node, clearanceMode }: { node: EgressNodeDTO; clearanceMode: ClearanceMode }) {
   const { t } = useTranslation();
   if (node.scope === "grok_build") return <span className="text-xs text-muted-foreground">—</span>;
+  const stickyLabel = node.proxyMode === "ipv6_sticky" ? t("settings.egress.proxyModeIPv6StickyShort") : "Resin";
   if (clearanceMode === "flaresolverr") {
-    return <Badge variant="secondary" className="text-[10px]">{node.accountBoundProxy ? `${t("settings.web.clearanceFlareSolverr")} · Resin` : t("settings.web.clearanceFlareSolverr")}</Badge>;
+    return <Badge variant="secondary" className="text-[10px]">{node.accountBoundProxy ? `${t("settings.web.clearanceFlareSolverr")} · ${stickyLabel}` : t("settings.web.clearanceFlareSolverr")}</Badge>;
   }
   if (clearanceMode === "on_demand") {
-    return <Badge variant="secondary" className="text-[10px]">{node.accountBoundProxy ? `${t("settings.web.clearanceOnDemand")} · Resin` : t("settings.web.clearanceOnDemand")}</Badge>;
+    return <Badge variant="secondary" className="text-[10px]">{node.accountBoundProxy ? `${t("settings.web.clearanceOnDemand")} · ${stickyLabel}` : t("settings.web.clearanceOnDemand")}</Badge>;
   }
   return <Badge variant={node.cookieConfigured ? "secondary" : "outline"} className={cn("text-[10px]", !node.cookieConfigured && "text-muted-foreground")}>{node.cookieConfigured ? t("settings.egress.configured") : t("settings.egress.none")}</Badge>;
 }

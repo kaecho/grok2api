@@ -52,6 +52,8 @@ type accountModel struct {
 	BuildRouteMode string `gorm:"size:16;not null;default:auto;check:chk_accounts_build_route_mode,build_route_mode IN ('auto','build','xai')"`
 	// BuildSuperEntitled 仅对 grok_build 有意义：管理员确认的 Super/1.5 entitlement；其他 Provider 保持 false。
 	BuildSuperEntitled bool `gorm:"not null;default:false"`
+	// StickyProxyUUID 是分配给账号的 IPv6 粘性代理唯一标识（UUID v4 小写）。
+	StickyProxyUUID string `gorm:"column:sticky_proxy_uuid;size:36;not null;default:'';check:chk_accounts_sticky_proxy_uuid,sticky_proxy_uuid = '' OR length(sticky_proxy_uuid) = 36"`
 	// EgressNodeID is nullable so existing accounts retain the legacy pool
 	// routing behavior until an administrator explicitly assigns a node.
 	EgressNodeID         *uint64 `gorm:"index:idx_accounts_egress_node"`
@@ -529,6 +531,7 @@ type egressNodeModel struct {
 	Name                        string  `gorm:"size:160;not null;check:chk_egress_nodes_name,length(trim(name)) BETWEEN 1 AND 160"`
 	Scope                       string  `gorm:"size:32;not null;check:chk_egress_nodes_specific_scope,scope IN ('grok_build','grok_web','grok_console','grok_web_asset','grok_console_asset')"`
 	Enabled                     bool    `gorm:"not null;default:true"`
+	ProxyMode                   string  `gorm:"size:32;not null;default:standard;check:chk_egress_nodes_proxy_mode,proxy_mode IN ('standard','proxy_pool','ipv6_sticky')"`
 	ProxyPool                   bool    `gorm:"not null;default:false"`
 	SourceID                    *uint64 `gorm:"uniqueIndex:uidx_egress_nodes_source_key,priority:1;index:idx_egress_nodes_source;constraint:OnUpdate:CASCADE,OnDelete:SET NULL"`
 	SourceKey                   string  `gorm:"size:64;not null;default:'';uniqueIndex:uidx_egress_nodes_source_key,priority:2;check:chk_egress_nodes_source_key,length(source_key) <= 64"`

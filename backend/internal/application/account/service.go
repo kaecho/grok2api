@@ -117,6 +117,13 @@ type buildBotFlagIndexRepository interface {
 	CountAvailableBuildBotFlagged(ctx context.Context, now time.Time) (int64, error)
 }
 
+// StickyUUIDEvictor drops cached egress HTTP clients and browser clearances
+// tied to rotated account IPv6 sticky UUIDs so subsequent requests immediately
+// dial a fresh exit address.
+type StickyUUIDEvictor interface {
+	EvictStickyUUIDs(uuids ...string)
+}
+
 type quotaRefreshState struct {
 	generation          uint64
 	publishedGeneration uint64
@@ -448,8 +455,13 @@ type Service struct {
 	// with LastErrorConsoleUnlinked instead of keeping them as reauthRequired.
 	autoDeleteConsoleUnlinked atomic.Bool
 	buildBotFlagCache         *resultcache.Cache[string, []uint64]
+	stickyEvictor             StickyUUIDEvictor
 	logger                    *slog.Logger
 	now                       func() time.Time
+}
+
+func (s *Service) SetStickyUUIDEvictor(value StickyUUIDEvictor) {
+	s.stickyEvictor = value
 }
 
 func (s *Service) SetQuotaRecoveryQueue(queue repository.QuotaRecoveryQueue) {
@@ -826,6 +838,52 @@ func (s *Service) BatchUpdate(ctx context.Context, providerValue accountdomain.P
 				_ = s.sticky.DeleteByAccount(ctx, id)
 			}
 		}
+	}
+	return updated, nil
+}
+
+// RotateStickyProxyUUID replaces one account's IPv6 sticky proxy UUID and
+// evicts runtime egress connections/clearances bound to the previous UUID.
+func (s *Service) RotateStickyProxyUUID(ctx context.Context, id uint64) (View, error) {
+	if id == 0 {
+		return View{}, invalidInput("账号 ID 无效")
+	}
+	repo, ok := s.accounts.(repository.StickyProxyUUIDRepository)
+	if !ok {
+		return View{}, ErrUnsupported
+	}
+	previousUUID, updated, err := repo.RotateAccountStickyProxyUUID(ctx, id)
+	if err != nil {
+		return View{}, mapRepositoryError(err)
+	}
+	if previousUUID != "" && s.stickyEvictor != nil {
+		s.stickyEvictor.EvictStickyUUIDs(previousUUID)
+	}
+	return s.Get(ctx, updated.ID)
+}
+
+// BatchRotateStickyProxyUUID replaces IPv6 sticky proxy UUIDs for a batch of
+// accounts within one provider pool and evicts runtime connections/clearances
+// bound to the previous UUIDs.
+func (s *Service) BatchRotateStickyProxyUUID(ctx context.Context, providerValue accountdomain.Provider, ids []uint64) (int64, error) {
+	ids, err := normalizeIDs(ids, maxBatchUpdateAccounts)
+	if err != nil {
+		return 0, err
+	}
+	if !providerValue.IsValid() {
+		return 0, invalidInput("账号来源无效")
+	}
+	repo, ok := s.accounts.(repository.StickyProxyUUIDRepository)
+	if !ok {
+		return 0, ErrUnsupported
+	}
+	slices.Sort(ids)
+	previousUUIDs, updated, err := repo.RotateAccountsStickyProxyUUID(ctx, providerValue, ids)
+	if err != nil {
+		return 0, mapRepositoryError(err)
+	}
+	if len(previousUUIDs) > 0 && s.stickyEvictor != nil {
+		s.stickyEvictor.EvictStickyUUIDs(previousUUIDs...)
 	}
 	return updated, nil
 }

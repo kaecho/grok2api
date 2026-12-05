@@ -1,12 +1,13 @@
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowRight, ClipboardPaste, Compass, Download, ExternalLink, FileUp, Link, MoreHorizontal, Pencil, Plus, RefreshCw, RotateCw, Search, SquareTerminal, TimerOff, Trash2, TriangleAlert, Webhook } from "lucide-react";
+import { ArrowRight, ClipboardPaste, Compass, Copy, Download, ExternalLink, FileUp, Fingerprint, Link, MoreHorizontal, Pencil, Plus, RefreshCw, RotateCw, Search, SquareTerminal, TimerOff, Trash2, TriangleAlert, Webhook } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useForm, useWatch } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { z } from "zod";
 
+import { copyToClipboard } from "@/shared/clipboard";
 import { CopyButton } from "@/shared/components/copy-button";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
@@ -64,6 +65,8 @@ import {
   refreshAllAccountTokens,
   refreshAllConsoleAccountQuotas,
   refreshAllWebAccountQuotas,
+  rotateAccountsStickyUuid,
+  rotateAccountStickyUuid,
   runWebAccountScripts,
   setWebAccountBirthDate,
   startDeviceAuthorization,
@@ -99,7 +102,7 @@ function isAbortError(error: unknown): boolean {
 
 type WebConversionTarget = "build" | "console";
 type BuildQuotaTask = "sync" | "reset";
-type EgressConfigurationTask = "bind" | "unbind";
+type EgressConfigurationTask = "bind" | "unbind" | "rotateUuid";
 type BuildDetectCounts = Record<BuildDetectItemDTO["outcome"], number>;
 
 const emptyBuildDetectCounts = (): BuildDetectCounts => ({ ok: 0, invalid: 0, failed: 0 });
@@ -518,6 +521,16 @@ export function AccountsPage() {
     onError: showError,
   });
 
+  const rotateStickyUuidMutation = useMutation({
+    mutationFn: rotateAccountStickyUuid,
+    onSuccess: (updatedAccount) => {
+      setEditing((current) => current?.id === updatedAccount.id ? updatedAccount : current);
+      invalidateAccountData();
+      toast.success(t("accounts.stickyUuidRotated"));
+    },
+    onError: showError,
+  });
+
   const quotaMutation = useMutation({
     mutationFn: refreshAccountQuota,
     onSuccess: () => {
@@ -880,6 +893,16 @@ export function AccountsPage() {
       invalidateAccountData();
       void queryClient.invalidateQueries({ queryKey: ["egress-nodes"] });
       toast.success(t("accounts.egressUnbound"));
+    },
+    onError: showError,
+  });
+  const batchRotateStickyUuidMutation = useMutation({
+    mutationFn: () => rotateAccountsStickyUuid([...selected], provider),
+    onSuccess: (result) => {
+      clearSelection();
+      setEgressConfigurationOpen(false);
+      invalidateAccountData();
+      toast.success(t("accounts.batchStickyUuidRotated", { count: result.updated }));
     },
     onError: showError,
   });
@@ -1270,6 +1293,7 @@ export function AccountsPage() {
     || batchDeleteMutation.isPending
     || bindEgressMutation.isPending
     || unbindEgressMutation.isPending
+    || batchRotateStickyUuidMutation.isPending
     || cleanupMutation.isPending
     || webConfirmationMutation.isPending
     || webAccountScriptsMutation.isPending;
@@ -1527,6 +1551,21 @@ export function AccountsPage() {
                             <DropdownMenuItem onClick={() => clearCooldownMutation.mutate(account.id)} disabled={clearCooldownMutation.isPending}>
                               <TimerOff />{t("accounts.clearCooldown")}
                             </DropdownMenuItem>
+                          ) : null}
+                          {account.stickyProxyUuid ? (
+                            <>
+                              <DropdownMenuItem onClick={() => {
+                                void copyToClipboard(account.stickyProxyUuid ?? "").then((ok) => {
+                                  if (ok) toast.success(t("common.copied"));
+                                  else toast.error(t("common.copyFailed"));
+                                });
+                              }}>
+                                <Copy />{t("accounts.copyStickyUuid")}
+                              </DropdownMenuItem>
+                              <DropdownMenuItem disabled={rotateStickyUuidMutation.isPending} onClick={() => rotateStickyUuidMutation.mutate(account.id)}>
+                                <Fingerprint />{t("accounts.rotateStickyUuid")}
+                              </DropdownMenuItem>
+                            </>
                           ) : null}
                           <DropdownMenuItem onClick={() => provider === "grok_build" ? billingMutation.mutate(account.id) : quotaMutation.mutate(account.id)}><RefreshCw />{provider === "grok_build" ? t("accounts.refreshBilling") : t("accounts.refreshModeQuota")}</DropdownMenuItem>
                           <DropdownMenuSeparator />
@@ -1825,7 +1864,7 @@ export function AccountsPage() {
       </Dialog>
 
       <Dialog open={Boolean(editing)} onOpenChange={(open) => !open && setEditing(null)}>
-        <DialogContent>
+        <DialogContent className="max-h-[calc(100svh-2rem)] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>{t("common.edit")} {editing?.name}</DialogTitle>
             <DialogDescription>{editing?.email ?? editing?.userId}</DialogDescription>
@@ -1888,6 +1927,33 @@ export function AccountsPage() {
                   </label>
                 ) : null}
                 {form.formState.errors.cloudflareCookies ? <p className="text-xs text-destructive">{form.formState.errors.cloudflareCookies.message}</p> : null}
+              </div>
+            ) : null}
+            {editing ? (
+              <div className="space-y-1.5 rounded-md bg-muted/50 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <Label className="text-xs font-medium">{t("accounts.stickyUuid")}</Label>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    className="h-7 shrink-0 px-2 text-xs"
+                    disabled={rotateStickyUuidMutation.isPending}
+                    onClick={() => rotateStickyUuidMutation.mutate(editing.id)}
+                  >
+                    {rotateStickyUuidMutation.isPending ? <Spinner className="size-3.5" /> : <RefreshCw className="size-3.5" />}
+                    {t(editing.stickyProxyUuid ? "accounts.rotateStickyUuid" : "accounts.assignStickyUuid")}
+                  </Button>
+                </div>
+                {editing.stickyProxyUuid ? (
+                  <div className="flex items-center justify-between gap-2">
+                    <code className="min-w-0 flex-1 truncate select-all font-mono text-xs" title={editing.stickyProxyUuid}>{editing.stickyProxyUuid}</code>
+                    <CopyButton value={editing.stickyProxyUuid} className="-mr-1 size-7" onCopied={() => toast.success(t("common.copied"))} />
+                  </div>
+                ) : (
+                  <p className="text-xs text-muted-foreground">{t("accounts.stickyUuidUnassigned")}</p>
+                )}
+                <p className="text-xs text-muted-foreground">{t("accounts.stickyUuidHelp")}</p>
               </div>
             ) : null}
             <DialogFooter><Button type="button" variant="secondary" size="sm" onClick={() => setEditing(null)}>{t("common.cancel")}</Button><Button type="submit" size="sm" disabled={updateMutation.isPending}>{updateMutation.isPending ? <Spinner /> : null}{t("common.save")}</Button></DialogFooter>
@@ -2080,23 +2146,24 @@ export function AccountsPage() {
       </AlertDialog>
 
       <Dialog open={egressConfigurationOpen} onOpenChange={(open) => {
-        if (bindEgressMutation.isPending || unbindEgressMutation.isPending) return;
+        if (bindEgressMutation.isPending || unbindEgressMutation.isPending || batchRotateStickyUuidMutation.isPending) return;
         setEgressConfigurationOpen(open);
         if (!open) {
           setEgressConfigurationTask("bind");
           setEgressNodeID("");
         }
       }}>
-        <DialogContent className="sm:max-w-[460px]">
+        <DialogContent className="sm:max-w-[500px]">
           <DialogHeader>
             <DialogTitle>{t("accounts.egressConfigurationTitle", { count: selected.size })}</DialogTitle>
             <DialogDescription>{t("accounts.egressConfigurationDescription")}</DialogDescription>
           </DialogHeader>
           <div className="space-y-3">
             <Tabs value={egressConfigurationTask} onValueChange={(value) => setEgressConfigurationTask(value as EgressConfigurationTask)}>
-              <TabsList className="grid h-10 w-full grid-cols-2 p-1">
-                <TabsTrigger value="bind" className="h-8 font-normal" disabled={bindEgressMutation.isPending || unbindEgressMutation.isPending}>{t("accounts.bindEgress")}</TabsTrigger>
-                <TabsTrigger value="unbind" className="h-8 font-normal" disabled={bindEgressMutation.isPending || unbindEgressMutation.isPending}>{t("accounts.unbindEgress")}</TabsTrigger>
+              <TabsList className="grid h-10 w-full grid-cols-3 p-1">
+                <TabsTrigger value="bind" className="h-8 font-normal" disabled={bindEgressMutation.isPending || unbindEgressMutation.isPending || batchRotateStickyUuidMutation.isPending}>{t("accounts.bindEgress")}</TabsTrigger>
+                <TabsTrigger value="unbind" className="h-8 font-normal" disabled={bindEgressMutation.isPending || unbindEgressMutation.isPending || batchRotateStickyUuidMutation.isPending}>{t("accounts.unbindEgress")}</TabsTrigger>
+                <TabsTrigger value="rotateUuid" className="h-8 font-normal" disabled={bindEgressMutation.isPending || unbindEgressMutation.isPending || batchRotateStickyUuidMutation.isPending}>{t("accounts.batchRotateStickyUuid")}</TabsTrigger>
               </TabsList>
             </Tabs>
             {egressConfigurationTask === "bind" ? (
@@ -2112,7 +2179,7 @@ export function AccountsPage() {
                         <SelectContent>
                           {bindableEgressNodes.map((node) => (
                             <SelectItem key={node.id} value={node.id}>
-                              {node.name} ({node.assignedAccountCount}{node.accountCapacity > 0 ? ` / ${node.accountCapacity}` : ` / ${t("settings.egress.unlimited")}`})
+                              {node.name}{node.proxyMode === "ipv6_sticky" ? ` · ${t("settings.egress.proxyModeIPv6StickyShort")}` : ""} ({node.assignedAccountCount}{node.accountCapacity > 0 ? ` / ${node.accountCapacity}` : ` / ${t("settings.egress.unlimited")}`})
                             </SelectItem>
                           ))}
                         </SelectContent>
@@ -2121,20 +2188,25 @@ export function AccountsPage() {
                   ) : <p className="text-xs leading-5 text-muted-foreground">{t("accounts.bindEgressNoNodes")}</p>
                 ) : null}
               </div>
-            ) : <p className="min-h-20 text-xs leading-5 text-muted-foreground">{t("accounts.unbindEgressDescription")}</p>}
+            ) : egressConfigurationTask === "unbind" ? (
+              <p className="min-h-20 text-xs leading-5 text-muted-foreground">{t("accounts.unbindEgressDescription")}</p>
+            ) : (
+              <p className="min-h-20 text-xs leading-5 text-muted-foreground">{t("accounts.batchRotateStickyUuidDescription")}</p>
+            )}
           </div>
           <DialogFooter>
-            <Button type="button" variant="secondary" size="sm" disabled={bindEgressMutation.isPending || unbindEgressMutation.isPending} onClick={() => setEgressConfigurationOpen(false)}>{t("common.cancel")}</Button>
+            <Button type="button" variant="secondary" size="sm" disabled={bindEgressMutation.isPending || unbindEgressMutation.isPending || batchRotateStickyUuidMutation.isPending} onClick={() => setEgressConfigurationOpen(false)}>{t("common.cancel")}</Button>
             <Button
               type="button"
               size="sm"
-              disabled={bindEgressMutation.isPending || unbindEgressMutation.isPending || (egressConfigurationTask === "bind" && (!egressNodeID || egressNodesQuery.isPending || egressNodesQuery.isError))}
+              disabled={bindEgressMutation.isPending || unbindEgressMutation.isPending || batchRotateStickyUuidMutation.isPending || (egressConfigurationTask === "bind" && (!egressNodeID || egressNodesQuery.isPending || egressNodesQuery.isError))}
               onClick={() => {
                 if (egressConfigurationTask === "bind") bindEgressMutation.mutate();
-                else unbindEgressMutation.mutate();
+                else if (egressConfigurationTask === "unbind") unbindEgressMutation.mutate();
+                else batchRotateStickyUuidMutation.mutate();
               }}
             >
-              {bindEgressMutation.isPending || unbindEgressMutation.isPending ? <Spinner /> : null}
+              {bindEgressMutation.isPending || unbindEgressMutation.isPending || batchRotateStickyUuidMutation.isPending ? <Spinner /> : null}
               {t("accountQuotaTask.execute")}
             </Button>
           </DialogFooter>
