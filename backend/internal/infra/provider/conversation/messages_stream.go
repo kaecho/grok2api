@@ -262,17 +262,7 @@ func (c *streamConverter) doneMessages(status string) error {
 			return err
 		}
 	}
-	stopReason := "end_turn"
-	// Only client function tools force tool_use stop. Hosted web_search is end_turn.
-	if len(c.tools) > 0 {
-		stopReason = "tool_use"
-	} else if c.stopSequence != "" {
-		stopReason = "stop_sequence"
-	} else if c.refused {
-		stopReason = "refusal"
-	} else if status == "incomplete" {
-		stopReason = "max_tokens"
-	}
+	stopReason := messagesStopReason(len(c.tools) > 0, c.stopSequence, c.refused, status, c.incompleteReason)
 	usage := anthropicUsage(c.usage, webSearchRequestCount(c.webSearch))
 	if err := c.writeEvent("message_delta", map[string]any{
 		"type": "message_delta", "delta": map[string]any{"stop_reason": stopReason, "stop_sequence": nullableAnthropicString(c.stopSequence)},

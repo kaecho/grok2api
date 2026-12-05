@@ -328,3 +328,95 @@ func TestConvertResponsesStreamDoomLoopCountersResetAndStaySeparate(t *testing.T
 		t.Fatalf("stream did not complete: %s", converted)
 	}
 }
+
+func TestConvertResponsesStreamIgnoresDoomLoopCheckEvents(t *testing.T) {
+	stream := strings.Join([]string{
+		`event: response.doom_loop_check`,
+		`data: {"type":"response.doom_loop_check","doom_loop_check":{"triggers":["tail_repetition:4@thinking"]}}`, "",
+		`event: response.created`,
+		`data: {"type":"response.created","response":{"id":"resp_dlc","model":"grok-4.6","status":"in_progress"}}`, "",
+		`event: response.output_text.delta`,
+		`data: {"type":"response.output_text.delta","delta":"hello "}`, "",
+		`data: {"type":"response.doom_loop_check","doom_loop_check":{"triggers":["exact_repetition:42x3@thinking","low_logprob@response"]}}`, "",
+		`event: response.doom_loop_check`,
+		`data: not-even-json`, "",
+		`event: response.output_text.delta`,
+		`data: {"type":"response.output_text.delta","delta":"world"}`, "",
+		`event: response.doom_loop_check`,
+		`data: {"type":"response.doom_loop_check","detected":true}`, "",
+		`event: response.completed`,
+		`data: {"type":"response.completed","response":{"id":"resp_dlc","model":"grok-4.6","status":"completed"}}`, "", "",
+	}, "\n")
+
+	for _, operation := range []string{OperationChat, OperationMessages, OperationResponses} {
+		t.Run(operation, func(t *testing.T) {
+			converted, err := io.ReadAll(ConvertResponseStream(io.NopCloser(strings.NewReader(stream)), operation))
+			if err != nil {
+				t.Fatalf("%s failed on response.doom_loop_check: %v", operation, err)
+			}
+			text := string(converted)
+			switch operation {
+			case OperationChat:
+				if strings.Contains(text, "doom_loop_check") {
+					t.Fatalf("chat stream leaked doom_loop_check: %s", text)
+				}
+				if !strings.Contains(text, `"id":"chatcmpl_dlc"`) || !strings.Contains(text, `"content":"hello "`) || !strings.Contains(text, `"content":"world"`) || !strings.Contains(text, "data: [DONE]") {
+					t.Fatalf("chat stream output corrupted: %s", text)
+				}
+			case OperationMessages:
+				if strings.Contains(text, "doom_loop_check") {
+					t.Fatalf("messages stream leaked doom_loop_check: %s", text)
+				}
+				if !strings.Contains(text, `"id":"msg_dlc"`) || !strings.Contains(text, `"text":"hello "`) || !strings.Contains(text, `"text":"world"`) || !strings.Contains(text, "event: message_stop") {
+					t.Fatalf("messages stream output corrupted: %s", text)
+				}
+			case OperationResponses:
+				if text != stream {
+					t.Fatalf("native responses bytes changed")
+				}
+			}
+		})
+	}
+}
+
+func TestConvertResponsesStreamDoomLoopCheckDoesNotResetRepeatCounters(t *testing.T) {
+	buildStream := func(deltaEvent, deltaPayload string, half int) string {
+		lines := []string{
+			`event: response.created`,
+			`data: {"type":"response.created","response":{"id":"resp_1","model":"grok-4.6","status":"in_progress"}}`, "",
+		}
+		for i := 0; i < half; i++ {
+			lines = append(lines, "event: "+deltaEvent, "data: "+deltaPayload, "")
+		}
+		lines = append(lines,
+			`event: response.doom_loop_check`,
+			`data: {"type":"response.doom_loop_check","doom_loop_check":{"triggers":["tail_repetition:4@thinking"]}}`, "",
+			`data: {"type":"response.doom_loop_check","detected":true}`, "",
+		)
+		for i := 0; i < half; i++ {
+			lines = append(lines, "event: "+deltaEvent, "data: "+deltaPayload, "")
+		}
+		lines = append(lines,
+			`event: response.completed`,
+			`data: {"type":"response.completed","response":{"id":"resp_1","status":"completed"}}`, "", "")
+		return strings.Join(lines, "\n")
+	}
+
+	contentStream := buildStream("response.output_text.delta", `{"type":"response.output_text.delta","delta":"loop"}`, contentDoomLoopThreshold/2+4)
+	reasoningStream := buildStream("response.reasoning_text.delta", `{"type":"response.reasoning_text.delta","item_id":"rs_1","delta":"hmm"}`, reasoningDoomLoopThreshold/2+4)
+
+	for _, operation := range []string{OperationChat, OperationMessages, OperationResponses} {
+		t.Run("content/"+operation, func(t *testing.T) {
+			_, err := io.ReadAll(ConvertResponseStream(io.NopCloser(strings.NewReader(contentStream)), operation))
+			if !errors.Is(err, neterror.ErrUpstreamOutputLoop) {
+				t.Fatalf("%s content loop after doom_loop_check: err = %v", operation, err)
+			}
+		})
+		t.Run("reasoning/"+operation, func(t *testing.T) {
+			_, err := io.ReadAll(ConvertResponseStream(io.NopCloser(strings.NewReader(reasoningStream)), operation))
+			if !errors.Is(err, neterror.ErrUpstreamOutputLoop) {
+				t.Fatalf("%s reasoning loop after doom_loop_check: err = %v", operation, err)
+			}
+		})
+	}
+}

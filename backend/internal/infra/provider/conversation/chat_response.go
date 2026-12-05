@@ -7,9 +7,7 @@ func chatResponse(value parsedResponse) map[string]any {
 	if value.Reasoning != "" {
 		message["reasoning_content"] = value.Reasoning
 	}
-	finishReason := "stop"
 	if len(value.Calls) > 0 {
-		finishReason = "tool_calls"
 		if value.Text == "" {
 			message["content"] = nil
 		}
@@ -21,11 +19,8 @@ func chatResponse(value parsedResponse) map[string]any {
 			})
 		}
 		message["tool_calls"] = calls
-	} else if value.Refusal != "" {
-		finishReason = "content_filter"
-	} else if value.Status == "incomplete" {
-		finishReason = "length"
 	}
+	finishReason := chatFinishReason(len(value.Calls) > 0, value.StopSequence != "", value.Refusal != "", value.Status, value.IncompleteReason)
 	if value.Refusal != "" {
 		message["refusal"] = value.Refusal
 	}
@@ -40,21 +35,44 @@ func chatResponse(value parsedResponse) map[string]any {
 	}
 }
 
+func chatFinishReason(hasCalls, matchedStopSequence, refused bool, status, incompleteReason string) string {
+	if hasCalls {
+		return "tool_calls"
+	}
+	if matchedStopSequence {
+		return "stop"
+	}
+	if refused {
+		return "content_filter"
+	}
+	switch strings.ToLower(strings.TrimSpace(incompleteReason)) {
+	case "content_filter":
+		return "content_filter"
+	case "max_output_tokens", "max_prompt_tokens", "max_time_limit":
+		return "length"
+	}
+	if strings.EqualFold(strings.TrimSpace(status), "incomplete") {
+		return "length"
+	}
+	return "stop"
+}
+
 func chatUsage(value responseUsage) map[string]any {
-	total := value.TotalTokens
+	inputTokens := max(int64(0), value.InputTokens)
+	outputTokens := max(int64(0), value.OutputTokens)
+	total := max(int64(0), value.TotalTokens)
 	if total == 0 {
-		total = value.InputTokens + value.OutputTokens
+		total = inputTokens + outputTokens
 	}
-	return map[string]any{
-		"prompt_tokens": value.InputTokens, "completion_tokens": value.OutputTokens,
-		"total_tokens":               total,
-		"prompt_tokens_details":      map[string]any{"cached_tokens": value.InputTokensDetails.CachedTokens},
-		"completion_tokens_details":  map[string]any{"reasoning_tokens": value.OutputTokensDetails.ReasoningTokens},
-		"cost_in_usd_ticks":          value.CostInUSDTicks,
-		"num_sources_used":           value.NumSourcesUsed,
-		"num_server_side_tools_used": value.NumServerSideToolsUsed,
-		"context_details": map[string]any{
-			"input_tokens": value.ContextDetails.InputTokens, "output_tokens": value.ContextDetails.OutputTokens,
-		},
+	cachedTokens := max(int64(0), value.InputTokensDetails.CachedTokens)
+	reasoningTokens := max(int64(0), value.OutputTokensDetails.ReasoningTokens)
+	usage := map[string]any{
+		"prompt_tokens":             inputTokens,
+		"completion_tokens":         outputTokens,
+		"total_tokens":              total,
+		"prompt_tokens_details":     map[string]any{"cached_tokens": cachedTokens},
+		"completion_tokens_details": map[string]any{"reasoning_tokens": reasoningTokens},
 	}
+	appendUpstreamUsageExtensions(usage, value)
+	return usage
 }

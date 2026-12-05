@@ -324,7 +324,8 @@ func TestForwardResponseMatchesGrokBuildHeadersAndPreservesReasoning(t *testing.
 		}
 		requestUUID, requestErr := uuid.Parse(requestID)
 		agentUUID, agentErr := uuid.Parse(r.Header.Get("x-grok-agent-id"))
-		if requestErr != nil || requestUUID.Version() != uuid.Version(4) || agentErr != nil || agentUUID.Version() != uuid.Version(4) || sessionID != expectedSessionID || r.Header.Get("x-grok-conv-id") != sessionID || r.Header.Get("x-grok-conv-group-id") != grokConversationGroupID(sessionID) {
+		expectedAgentID := uuid.NewSHA1(uuid.NameSpaceOID, []byte(grokAgentIDNamespace+"user-123")).String()
+		if requestErr != nil || requestUUID.Version() != uuid.Version(4) || agentErr != nil || agentUUID.Version() != uuid.Version(5) || r.Header.Get("x-grok-agent-id") != expectedAgentID || sessionID != expectedSessionID || r.Header.Get("x-grok-conv-id") != sessionID || r.Header.Get("x-grok-conv-group-id") != grokConversationGroupID(sessionID) {
 			t.Fatalf("client identity headers = %#v", r.Header)
 		}
 		for _, legacy := range []string{"x-grok-client-surface", "x-grok-client-name", "x-grok-conversation-id", "x-grok-session-id-legacy", "x-grok-request-id"} {
@@ -332,7 +333,7 @@ func TestForwardResponseMatchesGrokBuildHeadersAndPreservesReasoning(t *testing.
 				t.Fatalf("legacy header %s = %q", legacy, r.Header.Get(legacy))
 			}
 		}
-		if r.Header.Get("x-grok-user-id") != "user-123" || r.Header.Get("x-grok-turn-idx") != "7" || r.Header.Get("x-userid") != "" || r.Header.Get("Accept-Encoding") != "gzip" || len(r.Header.Get("traceparent")) != 55 {
+		if r.Header.Get("x-grok-user-id") != "user-123" || r.Header.Get("x-grok-turn-idx") != "7" || r.Header.Get("x-userid") != "" || r.Header.Get("Accept-Encoding") != "gzip, br, deflate" || len(r.Header.Get("traceparent")) != 55 {
 			t.Fatalf("protocol headers = %#v", r.Header)
 		}
 		if _, ok := r.Header["Tracestate"]; ok {
@@ -928,8 +929,14 @@ func TestInferenceIdentityIsConversationScopedNotAccountScoped(t *testing.T) {
 	first := build(1, "conversation-a")
 	second := build(2, "conversation-a")
 	third := build(1, "conversation-b")
-	if first.Get("x-grok-agent-id") != second.Get("x-grok-agent-id") || first.Get("x-grok-session-id") != second.Get("x-grok-session-id") {
-		t.Fatalf("same conversation identity changed across accounts: first=%#v second=%#v", first, second)
+	if first.Get("x-grok-session-id") != second.Get("x-grok-session-id") {
+		t.Fatalf("same conversation session changed across accounts: first=%#v second=%#v", first, second)
+	}
+	if first.Get("x-grok-agent-id") == second.Get("x-grok-agent-id") {
+		t.Fatalf("distinct accounts must not share x-grok-agent-id: %q", first.Get("x-grok-agent-id"))
+	}
+	if first.Get("x-grok-agent-id") != third.Get("x-grok-agent-id") {
+		t.Fatalf("same account agent ID changed across conversations: first=%q third=%q", first.Get("x-grok-agent-id"), third.Get("x-grok-agent-id"))
 	}
 	if first.Get("x-grok-req-id") == second.Get("x-grok-req-id") {
 		t.Fatalf("request ID was reused: %q", first.Get("x-grok-req-id"))
@@ -1001,7 +1008,7 @@ func TestForwardResponseDecodesExplicitGzipResponse(t *testing.T) {
 	}
 	adapter := NewAdapter(Config{BaseURL: "https://cli-chat-proxy.grok.com/v1"}, cipher)
 	adapter.http.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
-		if request.Header.Get("Accept-Encoding") != "gzip" {
+		if request.Header.Get("Accept-Encoding") != "gzip, br, deflate" {
 			t.Fatalf("Accept-Encoding = %q", request.Header.Get("Accept-Encoding"))
 		}
 		return &http.Response{

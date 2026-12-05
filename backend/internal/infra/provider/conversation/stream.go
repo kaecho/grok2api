@@ -77,6 +77,7 @@ type streamConverter struct {
 	options                ResponseOptions
 	stopFilter             *anthropicStreamStopFilter
 	stopSequence           string
+	incompleteReason       string
 	refused                bool
 	reasoningEvidenceBytes int
 	reasoningItems         map[string]*reasoningStreamState
@@ -290,8 +291,14 @@ func (c *streamConverter) handle(event string, data []byte) error {
 	if c.finished {
 		return nil
 	}
+	if strings.TrimSpace(event) == "response.doom_loop_check" {
+		return nil
+	}
 	typeName, root, ok := parseSSEEvent(event, data)
 	if !ok {
+		return nil
+	}
+	if isDoomLoopCheckEvent(event, typeName, root) {
 		return nil
 	}
 	if err := c.repeatTracker.trackEvent(typeName, root); err != nil {
@@ -409,6 +416,9 @@ func (c *streamConverter) handle(event string, data []byte) error {
 	case "response.completed", "response.incomplete":
 		var response responseEnvelope
 		_ = json.Unmarshal(root["response"], &response)
+		if typeName == "response.incomplete" && response.Error != nil {
+			return c.streamError(data)
+		}
 		// Some upstream streams omit output_item.done and put the complete
 		// reasoning/function_call objects only in the terminal envelope. Record
 		// those objects before done() commits the replay cache.
@@ -431,7 +441,7 @@ func (c *streamConverter) handle(event string, data []byte) error {
 			}
 		}
 		status := response.Status
-		if status == "" && typeName == "response.incomplete" {
+		if status == "" && (typeName == "response.incomplete" || c.incompleteReason != "") {
 			status = "incomplete"
 		}
 		c.terminalEvent = true
@@ -772,38 +782,46 @@ func (c *streamConverter) setResponse(value responseEnvelope) {
 	if value.CreatedAt != 0 {
 		c.created = value.CreatedAt
 	}
+	if reason := value.incompleteReason(); reason != "" {
+		c.incompleteReason = reason
+	}
 	c.usage = mergeResponseUsage(c.usage, value.Usage)
 }
 
 func mergeResponseUsage(current, update responseUsage) responseUsage {
-	if update.InputTokens != 0 {
+	tokensUpdated := false
+	if update.InputTokens > 0 {
 		current.InputTokens = update.InputTokens
+		tokensUpdated = true
 	}
-	if update.OutputTokens != 0 {
+	if update.OutputTokens > 0 {
 		current.OutputTokens = update.OutputTokens
+		tokensUpdated = true
 	}
-	if update.TotalTokens != 0 {
+	if update.TotalTokens > 0 {
 		current.TotalTokens = update.TotalTokens
+	} else if tokensUpdated {
+		current.TotalTokens = current.InputTokens + current.OutputTokens
 	}
-	if update.CostInUSDTicks != 0 {
+	if update.CostInUSDTicks > 0 {
 		current.CostInUSDTicks = update.CostInUSDTicks
 	}
-	if update.NumSourcesUsed != 0 {
+	if update.NumSourcesUsed > 0 {
 		current.NumSourcesUsed = update.NumSourcesUsed
 	}
-	if update.NumServerSideToolsUsed != 0 {
+	if update.NumServerSideToolsUsed > 0 {
 		current.NumServerSideToolsUsed = update.NumServerSideToolsUsed
 	}
-	if update.InputTokensDetails.CachedTokens != 0 {
+	if update.InputTokensDetails.CachedTokens > 0 {
 		current.InputTokensDetails.CachedTokens = update.InputTokensDetails.CachedTokens
 	}
-	if update.OutputTokensDetails.ReasoningTokens != 0 {
+	if update.OutputTokensDetails.ReasoningTokens > 0 {
 		current.OutputTokensDetails.ReasoningTokens = update.OutputTokensDetails.ReasoningTokens
 	}
-	if update.ContextDetails.InputTokens != 0 {
+	if update.ContextDetails.InputTokens > 0 {
 		current.ContextDetails.InputTokens = update.ContextDetails.InputTokens
 	}
-	if update.ContextDetails.OutputTokens != 0 {
+	if update.ContextDetails.OutputTokens > 0 {
 		current.ContextDetails.OutputTokens = update.ContextDetails.OutputTokens
 	}
 	return current
@@ -985,9 +1003,22 @@ func parseSSEEvent(event string, data []byte) (string, map[string]json.RawMessag
 	return typeName, root, true
 }
 
+func isDoomLoopCheckEvent(event, typeName string, root map[string]json.RawMessage) bool {
+	if strings.TrimSpace(event) == "response.doom_loop_check" || typeName == "response.doom_loop_check" {
+		return true
+	}
+	if root == nil {
+		return false
+	}
+	var payloadType string
+	return json.Unmarshal(root["type"], &payloadType) == nil && payloadType == "response.doom_loop_check"
+}
+
 func (t *streamRepeatTracker) trackEvent(typeName string, root map[string]json.RawMessage) error {
 	var delta string
 	switch typeName {
+	case "response.doom_loop_check":
+		return nil
 	case "response.output_text.delta":
 		_ = json.Unmarshal(root["delta"], &delta)
 		return t.trackContent(delta)
@@ -1043,8 +1074,11 @@ func guardResponseStream(source io.ReadCloser) io.ReadCloser {
 		defer stream.closeSource()
 		tracker := streamRepeatTracker{}
 		err := consumeSSE(io.TeeReader(source, writer), func(event string, data []byte) error {
+			if strings.TrimSpace(event) == "response.doom_loop_check" {
+				return nil
+			}
 			typeName, root, ok := parseSSEEvent(event, data)
-			if !ok {
+			if !ok || isDoomLoopCheckEvent(event, typeName, root) {
 				return nil
 			}
 			return tracker.trackEvent(typeName, root)

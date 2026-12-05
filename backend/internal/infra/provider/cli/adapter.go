@@ -2,10 +2,10 @@ package cli
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -73,6 +73,7 @@ type Adapter struct {
 	// account ID: encrypted reasoning is portable across Build accounts.
 	conversationReasoningCache *conversation.ReasoningCache
 	compaction                 *gatewayCompactionCodec
+	settingsEncodings          *settingsEncodingCache
 	logger                     *slog.Logger
 }
 
@@ -80,7 +81,12 @@ func NewAdapter(cfg Config, cipher *security.Cipher) *Adapter {
 	cfg.ResponseHeaderTimeout = normalizeBuildResponseHeaderTimeout(cfg.ResponseHeaderTimeout)
 	cfg.StreamIdleTimeout = normalizeBuildStreamIdleTimeout(cfg.StreamIdleTimeout)
 	transport := newBuildDirectTransport(cfg.ResponseHeaderTimeout)
-	httpClient := &http.Client{Transport: transport}
+	httpClient := &http.Client{
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	// The official CLI uses a persistent machine identity. The gateway does not collect machine fingerprints;
 	// instead each backend process generates one random UUID for its lifetime as the Agent identity.
 	agentID := uuid.NewString()
@@ -90,7 +96,12 @@ func NewAdapter(cfg Config, cipher *security.Cipher) *Adapter {
 		conversationReasoningCache: conversation.NewReasoningCache(0, 0),
 		compaction:                 newGatewayCompactionCodec(cipher), logger: slog.Default(),
 	}
-	adapter.oauth = newOAuthClient(httpClient, func() string { return adapter.config().ClientVersion })
+	adapter.oauth = newOAuthClient(
+		httpClient,
+		func() string { return adapter.config().ClientVersion },
+		func() string { return adapter.config().UserAgent },
+	)
+	adapter.settingsEncodings = newSettingsEncodingCache(adapter.probeSettingsZstdSupport)
 	return adapter
 }
 
@@ -181,15 +192,20 @@ func (a *Adapter) UpdateConfig(cfg Config) {
 
 type buildDirectTransport struct {
 	current atomic.Pointer[http.Transport]
+	http1   atomic.Pointer[http.Transport]
 }
 
 func newBuildDirectTransport(responseHeaderTimeout time.Duration) *buildDirectTransport {
 	value := &buildDirectTransport{}
 	value.current.Store(newBuildHTTPTransport(responseHeaderTimeout))
+	value.http1.Store(newBuildHTTP1Transport(responseHeaderTimeout))
 	return value
 }
 
 func (t *buildDirectTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	if infraegress.ForceHTTP1FromContext(request.Context()) {
+		return t.http1.Load().RoundTrip(request)
+	}
 	return t.current.Load().RoundTrip(request)
 }
 
@@ -198,6 +214,11 @@ func (t *buildDirectTransport) UpdateResponseHeaderTimeout(responseHeaderTimeout
 	previous := t.current.Swap(next)
 	if previous != nil {
 		previous.CloseIdleConnections()
+	}
+	nextHTTP1 := newBuildHTTP1Transport(responseHeaderTimeout)
+	previousHTTP1 := t.http1.Swap(nextHTTP1)
+	if previousHTTP1 != nil {
+		previousHTTP1.CloseIdleConnections()
 	}
 }
 
@@ -213,6 +234,23 @@ func newBuildHTTPTransport(responseHeaderTimeout time.Duration) *http.Transport 
 		slog.Warn("build_http2_health_config_failed", "error", err)
 	}
 	return transport
+}
+
+// newBuildHTTP1Transport builds a pool-less HTTP/1.1 transport for first-retry
+// pool-escape against poisoned HTTP/2 connections, matching grok-build's
+// force_http1 client.
+func newBuildHTTP1Transport(responseHeaderTimeout time.Duration) *http.Transport {
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		ForceAttemptHTTP2:     false,
+		TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
+		DisableKeepAlives:     true,
+		MaxIdleConns:          0,
+		MaxIdleConnsPerHost:   0,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: normalizeBuildResponseHeaderTimeout(responseHeaderTimeout),
+		ExpectContinueTimeout: time.Second,
+	}
 }
 
 func normalizeBuildResponseHeaderTimeout(value time.Duration) time.Duration {
@@ -288,6 +326,18 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 			}
 			return invalidResponsesResponse(err), nil
 		}
+		if !compactionRequested &&
+			strings.EqualFold(strings.TrimSpace(request.Method), http.MethodPost) &&
+			normalizeBuildAPIPath(request.Path) == "/responses" &&
+			a.isTrustedBuildIncludeRoute(base) {
+			body, err = applyBuildNoInlineCitationsInclude(body, request.Model)
+			if err != nil {
+				if request.Operation == conversation.OperationChat || request.Operation == conversation.OperationMessages {
+					return invalidConversationResponse(request.Operation, err), nil
+				}
+				return invalidResponsesResponse(err), nil
+			}
+		}
 	}
 	if request.Operation == conversation.OperationMessages && conversationOptions.AnthropicWebSearch {
 		request.ReasoningReplayKey = ""
@@ -339,7 +389,7 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 	if call.err != nil {
 		return nil, call.err
 	}
-	if err := normalizeGzipResponse(call.response); err != nil {
+	if err := decodeCompressedResponse(call.response); err != nil {
 		return nil, err
 	}
 	call, reasoningRecovery, recoveryErr := a.recoverReasoningDecodeFailure(ctx, request, accessToken, body, base, replayKey, call)
@@ -369,7 +419,7 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 				fallbackCall := a.doResponseRequest(fallbackCtx, request, accessToken, fallbackBody, fallbackBase)
 				fallbackErr := fallbackCall.err
 				if fallbackErr == nil {
-					fallbackErr = normalizeGzipResponse(fallbackCall.response)
+					fallbackErr = decodeCompressedResponse(fallbackCall.response)
 				}
 				fallbackRecovery := reasoningRecoveryOutcome{}
 				if fallbackErr == nil {
@@ -425,6 +475,8 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 		resp.Body = wrapBuildSemanticIdle(resp.Body, a.config().StreamIdleTimeout)
 	}
 	modelCatalogChanged := a.modelCatalogChanged(request.Credential.ID, resp.Header.Get("x-models-etag"))
+	contextWindow := parsePositiveInt64Header(resp.Header.Get("x-grok-context-window"))
+	maxCompletionTokens := parsePositiveInt64Header(resp.Header.Get("x-grok-max-completion-tokens"))
 	// Capture or clear reasoning replay in the upstream Responses shape before protocol conversion.
 	if a.shouldCaptureReplay(request, resp, replayKey) {
 		resp.Body = a.replay.CaptureBody(resp.Body, request.Model, replayKey, request.Streaming, isCompactPath(request.Path))
@@ -502,15 +554,15 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 				if diagnostic == nil {
 					return nil, convertErr
 				}
-				return &provider.Response{StatusCode: resp.StatusCode, Status: resp.Status, Header: diagnostic.Header.Clone(), Body: io.NopCloser(bytes.NewReader(data)), UpstreamURL: reqURL, Diagnostic: diagnostic, ReasoningRecoveryFailed: reasoningRecovery.failed, RecoveredPrimaryFailure: recoveredPrimaryFailure, RecoveredAttempts: recoveredAttempts(recoveredPrimaryAttempt, reasoningRecovery), RateLimit: rateLimit, ModelCatalogChanged: modelCatalogChanged}, nil
+				return &provider.Response{StatusCode: resp.StatusCode, Status: resp.Status, Header: diagnostic.Header.Clone(), Body: io.NopCloser(bytes.NewReader(data)), UpstreamURL: reqURL, Diagnostic: diagnostic, ReasoningRecoveryFailed: reasoningRecovery.failed, RecoveredPrimaryFailure: recoveredPrimaryFailure, RecoveredAttempts: recoveredAttempts(recoveredPrimaryAttempt, reasoningRecovery), RateLimit: rateLimit, ModelCatalogChanged: modelCatalogChanged, ContextWindow: contextWindow, MaxCompletionTokens: maxCompletionTokens}, nil
 			}
 			resp.Body = io.NopCloser(bytes.NewReader(converted))
 			resp.Header.Set("Content-Length", strconv.Itoa(len(converted)))
 			resp.Header.Set("Content-Type", "application/json")
-			return &provider.Response{StatusCode: resp.StatusCode, Status: resp.Status, Header: resp.Header.Clone(), Body: resp.Body, UpstreamURL: reqURL, Diagnostic: diagnostic, ReasoningRecoveryFailed: reasoningRecovery.failed, RecoveredPrimaryFailure: recoveredPrimaryFailure, RecoveredAttempts: recoveredAttempts(recoveredPrimaryAttempt, reasoningRecovery), RateLimit: rateLimit, ModelCatalogChanged: modelCatalogChanged}, nil
+			return &provider.Response{StatusCode: resp.StatusCode, Status: resp.Status, Header: resp.Header.Clone(), Body: resp.Body, UpstreamURL: reqURL, Diagnostic: diagnostic, ReasoningRecoveryFailed: reasoningRecovery.failed, RecoveredPrimaryFailure: recoveredPrimaryFailure, RecoveredAttempts: recoveredAttempts(recoveredPrimaryAttempt, reasoningRecovery), RateLimit: rateLimit, ModelCatalogChanged: modelCatalogChanged, ContextWindow: contextWindow, MaxCompletionTokens: maxCompletionTokens}, nil
 		}
 	}
-	return &provider.Response{StatusCode: resp.StatusCode, Status: resp.Status, Header: resp.Header.Clone(), Body: resp.Body, UpstreamURL: reqURL, Diagnostic: rateLimitDiagnostic, ReasoningRecoveryFailed: reasoningRecovery.failed, RecoveredPrimaryFailure: recoveredPrimaryFailure, RecoveredAttempts: recoveredAttempts(recoveredPrimaryAttempt, reasoningRecovery), RateLimit: rateLimit, ModelCatalogChanged: modelCatalogChanged}, nil
+	return &provider.Response{StatusCode: resp.StatusCode, Status: resp.Status, Header: resp.Header.Clone(), Body: resp.Body, UpstreamURL: reqURL, Diagnostic: rateLimitDiagnostic, ReasoningRecoveryFailed: reasoningRecovery.failed, RecoveredPrimaryFailure: recoveredPrimaryFailure, RecoveredAttempts: recoveredAttempts(recoveredPrimaryAttempt, reasoningRecovery), RateLimit: rateLimit, ModelCatalogChanged: modelCatalogChanged, ContextWindow: contextWindow, MaxCompletionTokens: maxCompletionTokens}, nil
 }
 
 // recoveredAttempts 按真实调用顺序汇总被 fallback 与 reasoning recovery 隐藏的失败。
@@ -596,13 +648,30 @@ func (a *Adapter) doResponseRequest(ctx context.Context, request provider.Respon
 	defer func() {
 		call.durationMS = time.Since(startedAt).Milliseconds()
 	}()
+	proxyPlane := a.isProxyPlane(call.upstreamURL)
+	wireBody := body
+	compressedZstd := false
+	if proxyPlane &&
+		strings.EqualFold(strings.TrimSpace(request.Method), http.MethodPost) &&
+		normalizeBuildAPIPath(request.Path) == "/responses" &&
+		len(body) >= buildZstdMinRequestBytes &&
+		strings.TrimSpace(request.Model) != "" &&
+		a.originSupportsZstdRequestEncoding(ctx, base, request.Credential, accessToken) {
+		if compressed, ok := compressRequestBodyZstd(body); ok {
+			wireBody = compressed
+			compressedZstd = true
+		}
+	}
 	var bodyReader io.Reader
-	if len(body) > 0 {
-		bodyReader = bytes.NewReader(body)
+	if len(wireBody) > 0 {
+		bodyReader = bytes.NewReader(wireBody)
 	}
 	requestCtx := infraegress.WithCredential(ctx, request.Credential)
 	if request.ForcedEgressNodeID != 0 {
 		requestCtx = infraegress.WithEgressNode(requestCtx, request.ForcedEgressNodeID)
+	}
+	if request.TransientRetry == 1 {
+		requestCtx = infraegress.WithForceHTTP1(requestCtx)
 	}
 	plane := "build"
 	if fallback := a.fallbackBaseURL(); fallback != "" && strings.EqualFold(strings.TrimRight(base, "/"), fallback) {
@@ -619,21 +688,32 @@ func (a *Adapter) doResponseRequest(ctx context.Context, request provider.Respon
 		call.err = err
 		return call
 	}
+	if prefix := strings.TrimSpace(request.RequestIDPrefix); prefix != "" {
+		if reqID := strings.TrimSpace(req.Header.Get("x-grok-req-id")); reqID != "" {
+			req.Header.Set("x-grok-req-id", prefix+reqID)
+		}
+	}
 	applyGrokTurnIndexHeader(req, request.GrokTurnIndex)
+	if strings.EqualFold(strings.TrimSpace(request.Method), http.MethodPost) {
+		applyGrokCompactionHeaders(req, request.CompactionsRemaining, request.CompactionAt)
+	}
 	if request.TransientRetry > 0 {
 		req.Header.Set("x-grok-transient-retry", strconv.Itoa(request.TransientRetry))
 	}
-	if len(body) > 0 {
+	if len(wireBody) > 0 {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if compressedZstd {
+		req.Header.Set("Content-Encoding", "zstd")
 	}
 	if request.Streaming {
 		req.Header.Set("Accept", "text/event-stream")
-		req.Header.Set("Accept-Encoding", "identity")
+		if strings.EqualFold(strings.TrimSpace(request.Method), http.MethodPost) && normalizeBuildAPIPath(request.Path) == "/responses" {
+			req.Header.Set("x-grok-doom-loop-check", "1024")
+			req.Header.Set("x-grok-exact-repetition-check", "64")
+		}
 	} else {
 		req.Header.Set("Accept", "application/json")
-	}
-	if request.IdempotencyID != "" {
-		req.Header.Set("Idempotency-Key", request.IdempotencyID)
 	}
 	// Streaming requests already receive transport/semantic idle protection.
 	// Non-streaming text inference needs its own cancel-cause-aware body timer:
@@ -676,6 +756,29 @@ func applyGrokTurnIndexHeader(request *http.Request, value string) {
 	}
 	if turnIndex := normalizeGrokTurnIndex(value); turnIndex != "" {
 		request.Header.Set("x-grok-turn-idx", turnIndex)
+	}
+}
+
+func parsePositiveInt64Header(value string) int64 {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return 0
+	}
+	parsed, err := strconv.ParseInt(trimmed, 10, 64)
+	if err != nil || parsed <= 0 {
+		return 0
+	}
+	return parsed
+}
+
+// applyGrokCompactionHeaders forwards validated non-negative integer compaction
+// hint headers supplied by incoming official clients.
+func applyGrokCompactionHeaders(request *http.Request, remaining, compactionAt string) {
+	if value := normalizeGrokTurnIndex(remaining); value != "" {
+		request.Header.Set("x-compactions-remaining", value)
+	}
+	if value := normalizeGrokTurnIndex(compactionAt); value != "" {
+		request.Header.Set("x-compaction-at", value)
 	}
 }
 
@@ -931,7 +1034,7 @@ func (a *Adapter) listModelsAt(ctx context.Context, credential account.Credentia
 	if err != nil {
 		return nil, 0, err
 	}
-	if err := normalizeGzipResponse(resp); err != nil {
+	if err := decodeCompressedResponse(resp); err != nil {
 		return nil, 0, err
 	}
 	defer resp.Body.Close()
@@ -1113,8 +1216,11 @@ func (a *Adapter) MarshalCredentials(values []provider.CredentialSeed) ([]byte, 
 
 func (a *Adapter) applyHeaders(req *http.Request, credential account.Credential, accessToken, model, promptCacheKey string, trace bool) error {
 	cfg := a.config()
+	proxyPlane := a.isProxyPlane(req.URL.String())
 	req.Header.Set("Authorization", "Bearer "+accessToken)
-	req.Header.Set("X-XAI-Token-Auth", cfg.TokenAuth)
+	if proxyPlane && strings.TrimSpace(cfg.TokenAuth) != "" {
+		req.Header.Set("X-XAI-Token-Auth", cfg.TokenAuth)
+	}
 	req.Header.Set("x-grok-client-version", cfg.ClientVersion)
 	req.Header.Set("x-grok-client-identifier", cfg.ClientIdentifier)
 	req.Header.Set("x-grok-client-mode", "headless")
@@ -1127,8 +1233,10 @@ func (a *Adapter) applyHeaders(req *http.Request, credential account.Credential,
 		if err != nil {
 			return err
 		}
-		req.Header.Set("x-authenticateresponse", "authenticate-response")
-		req.Header.Set("x-grok-agent-id", a.agentID)
+		if proxyPlane {
+			req.Header.Set("x-authenticateresponse", "authenticate-response")
+		}
+		req.Header.Set("x-grok-agent-id", a.grokAgentID(credential))
 		if sessionID != "" {
 			req.Header.Set("x-grok-session-id", sessionID)
 			req.Header.Set("x-grok-conv-id", sessionID)
@@ -1151,7 +1259,7 @@ func (a *Adapter) applyHeaders(req *http.Request, credential account.Credential,
 			return spanErr
 		}
 		req.Header.Set("traceparent", "00-"+traceID+"-"+spanID+"-01")
-	} else {
+	} else if proxyPlane {
 		if credential.UserID != "" {
 			req.Header.Set("x-userid", credential.UserID)
 		}
@@ -1160,12 +1268,30 @@ func (a *Adapter) applyHeaders(req *http.Request, credential account.Credential,
 		}
 	}
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Accept-Encoding", "gzip")
+	req.Header.Set("Accept-Encoding", buildAcceptEncodingHeader)
 	req.Header.Set("User-Agent", cfg.UserAgent)
-	if model != "" {
-		req.Header.Set("x-grok-model-override", model)
+	if trimmedModel := strings.TrimSpace(model); trimmedModel != "" {
+		req.Header.Set("x-grok-model-override", trimmedModel)
 	}
 	return nil
+}
+
+const grokAgentIDNamespace = "xai:grok-build:agent-id:"
+
+// grokAgentID derives a deterministic per-account UUIDv5 so pooled accounts do
+// not share a single process-wide agent ID and remain stable across restarts.
+func (a *Adapter) grokAgentID(credential account.Credential) string {
+	key := strings.TrimSpace(credential.UserID)
+	if key == "" && credential.ID > 0 {
+		key = fmt.Sprintf("acct:%d", credential.ID)
+	}
+	if key == "" {
+		key = strings.TrimSpace(credential.Email)
+	}
+	if key == "" {
+		return a.agentID
+	}
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(grokAgentIDNamespace+key)).String()
 }
 
 // grokSessionID converts a stable session key to the upstream x-grok-conv-id.
@@ -1216,36 +1342,6 @@ func randomHex(bytesLength int) (string, error) {
 	return hex.EncodeToString(value), nil
 }
 
-func normalizeGzipResponse(response *http.Response) error {
-	if response == nil || response.Body == nil || !strings.EqualFold(strings.TrimSpace(response.Header.Get("Content-Encoding")), "gzip") {
-		return nil
-	}
-	reader, err := gzip.NewReader(response.Body)
-	if err != nil {
-		_ = response.Body.Close()
-		return err
-	}
-	response.Body = &gzipResponseBody{Reader: reader, source: response.Body}
-	response.Header.Del("Content-Encoding")
-	response.Header.Del("Content-Length")
-	response.ContentLength = -1
-	return nil
-}
-
-type gzipResponseBody struct {
-	*gzip.Reader
-	source io.Closer
-}
-
-func (b *gzipResponseBody) Close() error {
-	readerErr := b.Reader.Close()
-	sourceErr := b.source.Close()
-	if readerErr != nil {
-		return readerErr
-	}
-	return sourceErr
-}
-
 func (a *Adapter) url(path string) string {
 	return strings.TrimRight(a.config().BaseURL, "/") + "/" + strings.TrimLeft(path, "/")
 }
@@ -1267,7 +1363,7 @@ func (a *Adapter) getBilling(ctx context.Context, credential account.Credential,
 	if err != nil {
 		return account.Billing{}, err
 	}
-	if err := normalizeGzipResponse(resp); err != nil {
+	if err := decodeCompressedResponse(resp); err != nil {
 		return account.Billing{}, err
 	}
 	defer resp.Body.Close()
@@ -1296,7 +1392,7 @@ func (a *Adapter) getSubscriptionTier(ctx context.Context, credential account.Cr
 	if err != nil {
 		return "", err
 	}
-	if err := normalizeGzipResponse(resp); err != nil {
+	if err := decodeCompressedResponse(resp); err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()

@@ -873,6 +873,15 @@ const docTemplate = `{
                 "image": {
                     "$ref": "#/definitions/httpserver.SwaggerVideoMediaInput"
                 },
+                "keyframes": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/httpserver.SwaggerVideoKeyframeInput"
+                    }
+                },
+                "last_frame": {
+                    "$ref": "#/definitions/httpserver.SwaggerVideoMediaInput"
+                },
                 "model": {
                     "type": "string",
                     "example": "grok-imagine-video"
@@ -899,6 +908,18 @@ const docTemplate = `{
                 },
                 "video": {
                     "$ref": "#/definitions/httpserver.SwaggerVideoMediaInput"
+                }
+            }
+        },
+        "httpserver.SwaggerVideoKeyframeInput": {
+            "type": "object",
+            "properties": {
+                "image": {
+                    "$ref": "#/definitions/httpserver.SwaggerVideoMediaInput"
+                },
+                "timestamp_s": {
+                    "type": "number",
+                    "example": 2.5
                 }
             }
         },

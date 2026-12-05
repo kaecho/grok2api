@@ -61,6 +61,7 @@ func TestStripReasoningEncryptedContentPreservesOnlyPortableHistory(t *testing.T
 func TestRecoverReasoningDecodeFailureRetriesSameUpstreamOnce(t *testing.T) {
 	adapter, encrypted := newReasoningRecoveryTestAdapter(t)
 	var calls atomic.Int32
+	var firstReqID string
 	adapter.http.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
 		call := calls.Add(1)
 		data, err := io.ReadAll(request.Body)
@@ -70,17 +71,21 @@ func TestRecoverReasoningDecodeFailureRetriesSameUpstreamOnce(t *testing.T) {
 		if request.URL.String() != "https://build.test/v1/responses" || request.Header.Get("Authorization") != "Bearer access-token" {
 			t.Fatalf("request = %s headers=%#v", request.URL, request.Header)
 		}
+		if request.Header.Get("Idempotency-Key") != "" {
+			t.Fatalf("Build request must not emit Idempotency-Key, got %q", request.Header.Get("Idempotency-Key"))
+		}
 		if call == 1 {
-			if request.Header.Get("Idempotency-Key") != "original-id" {
-				t.Fatalf("first idempotency key = %q", request.Header.Get("Idempotency-Key"))
+			firstReqID = request.Header.Get("x-grok-req-id")
+			if firstReqID == "" {
+				t.Fatal("first request missing x-grok-req-id")
 			}
 			if !strings.Contains(string(data), `"encrypted_content":"opaque"`) || !strings.Contains(string(data), `"summary":[]`) {
 				t.Fatalf("first body = %s", data)
 			}
 			return jsonHTTPResponse(request, http.StatusBadRequest, `{"error":"Could not decrypt the provided encrypted_content. Ensure the value is unmodified."}`), nil
 		}
-		if request.Header.Get("Idempotency-Key") == "" || request.Header.Get("Idempotency-Key") == "original-id" {
-			t.Fatalf("retry idempotency key = %q", request.Header.Get("Idempotency-Key"))
+		if retryReqID := request.Header.Get("x-grok-req-id"); retryReqID == "" || retryReqID == firstReqID {
+			t.Fatalf("retry x-grok-req-id = %q, first = %q", retryReqID, firstReqID)
 		}
 		var retryPayload struct {
 			Input []map[string]any `json:"input"`
@@ -672,11 +677,13 @@ func newReasoningRecoveryTestAdapter(t *testing.T) (*Adapter, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return NewAdapter(Config{
+	adapter := NewAdapter(Config{
 		BaseURL: "https://build.test/v1", FallbackBaseURL: "https://xai.test/v1",
 		ClientVersion: "0.2.110", ClientIdentifier: "grok-shell", TokenAuth: "xai-grok-cli",
 		UserAgent: "grok-shell/0.2.110 (linux; x86_64)",
-	}, cipher), encrypted
+	}, cipher)
+	adapter.settingsEncodings.SetDisabled(true)
+	return adapter, encrypted
 }
 
 func jsonHTTPResponse(request *http.Request, status int, body string) *http.Response {

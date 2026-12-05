@@ -1774,12 +1774,14 @@ func TestExtractMetadataPreservesLargeCostTicks(t *testing.T) {
 
 func TestCopyHeadersFiltersHopByHopAndUpstreamCookies(t *testing.T) {
 	source := http.Header{
-		"Connection":          {"X-Upstream-Internal"},
-		"Content-Type":        {"application/json"},
-		"Set-Cookie":          {"upstream_session=secret"},
-		"X-Models-Etag":       {`"upstream-account-catalog"`},
-		"X-Request-Id":        {"req_123"},
-		"X-Upstream-Internal": {"hidden"},
+		"Connection":                   {"X-Upstream-Internal"},
+		"Content-Type":                 {"application/json"},
+		"Set-Cookie":                   {"upstream_session=secret"},
+		"X-Models-Etag":                {`"upstream-account-catalog"`},
+		"X-Grok-Context-Window":        {"262144"},
+		"X-Grok-Max-Completion-Tokens": {"65536"},
+		"X-Request-Id":                 {"req_123"},
+		"X-Upstream-Internal":          {"hidden"},
 	}
 	destination := make(http.Header)
 
@@ -1788,8 +1790,13 @@ func TestCopyHeadersFiltersHopByHopAndUpstreamCookies(t *testing.T) {
 	if destination.Get("Content-Type") != "application/json" || destination.Get("X-Request-Id") != "req_123" {
 		t.Fatalf("forwarded headers = %#v", destination)
 	}
-	if destination.Get("Set-Cookie") != "" || destination.Get("X-Models-Etag") != "" || destination.Get("X-Upstream-Internal") != "" || destination.Get("Connection") != "" {
-		t.Fatalf("filtered headers leaked = %#v", destination)
+	for _, blocked := range []string{
+		"Set-Cookie", "X-Models-Etag", "X-Grok-Context-Window", "X-Grok-Max-Completion-Tokens",
+		"X-Upstream-Internal", "Connection",
+	} {
+		if destination.Get(blocked) != "" {
+			t.Fatalf("filtered header %q leaked = %#v", blocked, destination)
+		}
 	}
 }
 

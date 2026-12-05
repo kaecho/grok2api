@@ -134,6 +134,12 @@ definitions:
         type: integer
       image:
         $ref: '#/definitions/httpserver.SwaggerVideoMediaInput'
+      keyframes:
+        items:
+          $ref: '#/definitions/httpserver.SwaggerVideoKeyframeInput'
+        type: array
+      last_frame:
+        $ref: '#/definitions/httpserver.SwaggerVideoMediaInput'
       model:
         example: grok-imagine-video
         type: string
@@ -153,6 +159,14 @@ definitions:
         type: string
       video:
         $ref: '#/definitions/httpserver.SwaggerVideoMediaInput'
+    type: object
+  httpserver.SwaggerVideoKeyframeInput:
+    properties:
+      image:
+        $ref: '#/definitions/httpserver.SwaggerVideoMediaInput'
+      timestamp_s:
+        example: 2.5
+        type: number
     type: object
   httpserver.SwaggerVideoMediaInput:
     properties:

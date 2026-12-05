@@ -38,7 +38,7 @@ func TestPrepareImportedCredentialRefreshesRTOnlySeed(t *testing.T) {
 		}
 		return oauthResponse(http.StatusOK, response), nil
 	})}
-	adapter := &Adapter{oauth: newOAuthClient(httpClient, nil), cipher: cipher}
+	adapter := &Adapter{oauth: newOAuthClient(httpClient, nil, func() string { return "grok-shell/1.0.60 (linux; x86_64)" }), cipher: cipher}
 	prepared, err := adapter.PrepareImportedCredential(context.Background(), provider.CredentialSeed{OIDCClientID: "custom-client", RefreshToken: "original-rt"})
 	if err != nil {
 		t.Fatal(err)
@@ -142,6 +142,9 @@ func TestOAuthDeviceFlowMatchesOfficialWireContract(t *testing.T) {
 	tokenPolls := 0
 	httpClient := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
 		requests++
+		if request.Header.Get("User-Agent") != "grok-shell/0.2.111 (linux; x86_64)" {
+			t.Fatalf("User-Agent = %q", request.Header.Get("User-Agent"))
+		}
 		if request.Header.Get("x-grok-client-version") != version {
 			t.Fatalf("client version = %q, want %q", request.Header.Get("x-grok-client-version"), version)
 		}
@@ -171,7 +174,7 @@ func TestOAuthDeviceFlowMatchesOfficialWireContract(t *testing.T) {
 			return nil, nil
 		}
 	})}
-	client := newOAuthClient(httpClient, func() string { return version })
+	client := newOAuthClient(httpClient, func() string { return version }, func() string { return "grok-shell/0.2.111 (linux; x86_64)" })
 
 	authorization, err := client.startDevice(context.Background())
 	if err != nil {
@@ -225,6 +228,9 @@ func TestOAuthRefreshClassifiesPermanentAndTransientFailures(t *testing.T) {
 				if request.Header.Get("x-grok-client-version") != "" || request.Header.Get("x-grok-client-surface") != "" {
 					t.Fatalf("refresh request unexpectedly included device headers: %v", request.Header)
 				}
+				if request.Header.Get("User-Agent") != "grok-shell/0.2.111 (linux; x86_64)" {
+					t.Fatalf("refresh User-Agent = %q", request.Header.Get("User-Agent"))
+				}
 				if request.FormValue("grant_type") != "refresh_token" || request.FormValue("refresh_token") != "refresh" {
 					t.Fatalf("form = %#v", request.Form)
 				}
@@ -234,7 +240,7 @@ func TestOAuthRefreshClassifiesPermanentAndTransientFailures(t *testing.T) {
 				}
 				return &http.Response{StatusCode: test.status, Header: header, Body: io.NopCloser(strings.NewReader(test.body)), Request: request}, nil
 			})}
-			client := newOAuthClient(httpClient, func() string { return "0.2.111" })
+			client := newOAuthClient(httpClient, func() string { return "0.2.111" }, func() string { return "grok-shell/0.2.111 (linux; x86_64)" })
 			client.tokenURL = "https://auth.x.ai/oauth2/token"
 			_, err := client.refresh(context.Background(), "refresh")
 			var refreshErr *provider.CredentialRefreshError
@@ -258,7 +264,7 @@ func TestOAuthRefreshTreatsMalformedSuccessAsRetryable(t *testing.T) {
 	httpClient := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
 		return oauthResponse(http.StatusOK, `{"expires_in":3600}`), nil
 	})}
-	client := newOAuthClient(httpClient, nil)
+	client := newOAuthClient(httpClient, nil, nil)
 	_, err := client.refresh(context.Background(), "refresh")
 	var refreshErr *provider.CredentialRefreshError
 	if !errors.As(err, &refreshErr) || refreshErr.Code != "missing_access_token" || refreshErr.Permanent {

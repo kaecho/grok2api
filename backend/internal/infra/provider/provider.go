@@ -366,6 +366,13 @@ type ResponseResourceRequest struct {
 	AllowClientToolCacheRoute bool
 	// GrokTurnIndex is the explicit Grok Shell client turn; it is validated before Build egress and never fabricated by the server.
 	GrokTurnIndex string
+	// CompactionsRemaining and CompactionAt forward optional client-supplied
+	// x-compactions-remaining / x-compaction-at integer hints on Build requests.
+	CompactionsRemaining string
+	CompactionAt         string
+	// RequestIDPrefix optionally prefixes the generated x-grok-req-id UUID
+	// (e.g. "xai-compact-" for gateway compaction calls).
+	RequestIDPrefix string
 	// TransientRetry is the one-based turn resubmission attempt. Zero marks the
 	// initial submission and is omitted from the upstream request.
 	TransientRetry int
@@ -406,6 +413,10 @@ type Response struct {
 	// ModelCatalogChanged indicates that the model catalog ETag in an inference response differs from
 	// the ETag from the account's most recent successful /models sync.
 	ModelCatalogChanged bool
+	// ContextWindow and MaxCompletionTokens capture upstream x-grok-context-window
+	// and x-grok-max-completion-tokens response metadata headers when present.
+	ContextWindow       int64
+	MaxCompletionTokens int64
 }
 
 const (
@@ -586,9 +597,19 @@ type VideoRequest struct {
 	// ReferenceAudios are preset voice_ids for reference-to-video (official "reference_audios").
 	// At most 3 entries; may be used alone or with reference_images.
 	ReferenceAudios []string
+	// LastFrameURL is the optional ending frame image (official "last_frame" field).
+	LastFrameURL string
+	// Keyframes are optional timestamped frame inputs (official "keyframes" field).
+	Keyframes []VideoKeyframe
 	// VideoURL is required for edit/extend (official "video" field).
 	VideoURL string
 	Progress func(int)
+}
+
+// VideoKeyframe pins a reference image to a specific timestamp (seconds) in video generation.
+type VideoKeyframe struct {
+	ImageURL   string  `json:"image_url"`
+	TimestampS float64 `json:"timestamp_s"`
 }
 
 type VideoResult struct {

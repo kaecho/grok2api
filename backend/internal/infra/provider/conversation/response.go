@@ -3,6 +3,7 @@ package conversation
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -55,14 +56,26 @@ func (o ResponseOptions) InlineCitationsEnabled() bool {
 	return enabled
 }
 
+type responseIncompleteDetails struct {
+	Reason string `json:"reason"`
+}
+
 type responseEnvelope struct {
-	ID        string         `json:"id"`
-	Model     string         `json:"model"`
-	Status    string         `json:"status"`
-	CreatedAt int64          `json:"created_at"`
-	Output    []responseItem `json:"output"`
-	Usage     responseUsage  `json:"usage"`
-	Error     any            `json:"error"`
+	ID                string                     `json:"id"`
+	Model             string                     `json:"model"`
+	Status            string                     `json:"status"`
+	IncompleteDetails *responseIncompleteDetails `json:"incomplete_details"`
+	CreatedAt         int64                      `json:"created_at"`
+	Output            []responseItem             `json:"output"`
+	Usage             responseUsage              `json:"usage"`
+	Error             any                        `json:"error"`
+}
+
+func (e responseEnvelope) incompleteReason() string {
+	if e.IncompleteDetails == nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(e.IncompleteDetails.Reason))
 }
 
 type responseItem struct {
@@ -107,19 +120,20 @@ type responseUsage struct {
 }
 
 type parsedResponse struct {
-	ID           string
-	Model        string
-	CreatedAt    int64
-	Text         string
-	Reasoning    string
-	Signature    string
-	Refusal      string
-	Calls        []responseItem
-	WebSearch    []webSearchCall
-	Annotations  []any
-	Usage        responseUsage
-	Status       string
-	StopSequence string
+	ID               string
+	Model            string
+	CreatedAt        int64
+	Text             string
+	Reasoning        string
+	Signature        string
+	Refusal          string
+	Calls            []responseItem
+	WebSearch        []webSearchCall
+	Annotations      []any
+	Usage            responseUsage
+	Status           string
+	IncompleteReason string
+	StopSequence     string
 }
 
 // ConvertResponseJSON 将 Responses 非流式结果转换为 Chat Completions 或 Anthropic Messages。
@@ -162,7 +176,14 @@ func ConvertResponseJSONWithOptions(body []byte, operation string, options Respo
 }
 
 func parseResponse(value responseEnvelope) parsedResponse {
-	parsed := parsedResponse{ID: value.ID, Model: value.Model, CreatedAt: value.CreatedAt, Usage: value.Usage, Status: value.Status}
+	parsed := parsedResponse{
+		ID:               value.ID,
+		Model:            value.Model,
+		CreatedAt:        value.CreatedAt,
+		Usage:            value.Usage,
+		Status:           value.Status,
+		IncompleteReason: value.incompleteReason(),
+	}
 	if parsed.CreatedAt == 0 {
 		parsed.CreatedAt = time.Now().Unix()
 	}
@@ -214,4 +235,27 @@ func parseResponse(value responseEnvelope) parsedResponse {
 		parsed.WebSearch = mergeAnnotationTitles(parsed.WebSearch, annotations)
 	}
 	return parsed
+}
+
+// appendUpstreamUsageExtensions preserves positive xAI billing and context-window
+// telemetry on converted OpenAI/Anthropic usage objects while omitting absent or
+// non-positive sentinel values (matching grok-build normalization).
+func appendUpstreamUsageExtensions(target map[string]any, value responseUsage) {
+	if value.CostInUSDTicks > 0 {
+		target["cost_in_usd_ticks"] = value.CostInUSDTicks
+	}
+	if value.NumSourcesUsed > 0 {
+		target["num_sources_used"] = value.NumSourcesUsed
+	}
+	if value.NumServerSideToolsUsed > 0 {
+		target["num_server_side_tools_used"] = value.NumServerSideToolsUsed
+	}
+	contextInput := max(int64(0), value.ContextDetails.InputTokens)
+	contextOutput := max(int64(0), value.ContextDetails.OutputTokens)
+	if contextInput > 0 || contextOutput > 0 {
+		target["context_details"] = map[string]any{
+			"input_tokens":  contextInput,
+			"output_tokens": contextOutput,
+		}
+	}
 }

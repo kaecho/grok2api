@@ -176,19 +176,26 @@ type videoGenerationAudio struct {
 	VoiceID string `json:"voice_id"`
 }
 
+type videoGenerationKeyframe struct {
+	Image      videoGenerationImage `json:"image"`
+	TimestampS *float64             `json:"timestamp_s"`
+}
+
 type videoGenerationRequest struct {
-	Model           string                 `json:"model"`
-	Prompt          string                 `json:"prompt"`
-	User            *string                `json:"user"`
-	Duration        json.RawMessage        `json:"duration"`
-	AspectRatio     string                 `json:"aspect_ratio"`
-	Resolution      string                 `json:"resolution"`
-	Image           *videoGenerationImage  `json:"image"`
-	ReferenceImages []videoGenerationImage `json:"reference_images"`
-	ReferenceAudios []videoGenerationAudio `json:"reference_audios"`
-	Video           *videoGenerationImage  `json:"video"`
-	Output          json.RawMessage        `json:"output"`
-	StorageOptions  json.RawMessage        `json:"storage_options"`
+	Model           string                    `json:"model"`
+	Prompt          string                    `json:"prompt"`
+	User            *string                   `json:"user"`
+	Duration        json.RawMessage           `json:"duration"`
+	AspectRatio     string                    `json:"aspect_ratio"`
+	Resolution      string                    `json:"resolution"`
+	Image           *videoGenerationImage     `json:"image"`
+	LastFrame       *videoGenerationImage     `json:"last_frame"`
+	Keyframes       []videoGenerationKeyframe `json:"keyframes"`
+	ReferenceImages []videoGenerationImage    `json:"reference_images"`
+	ReferenceAudios []videoGenerationAudio    `json:"reference_audios"`
+	Video           *videoGenerationImage     `json:"video"`
+	Output          json.RawMessage           `json:"output"`
+	StorageOptions  json.RawMessage           `json:"storage_options"`
 }
 
 type modelListItem struct {
@@ -327,6 +334,8 @@ func (h *Handler) createChatCompletion(c *gin.Context) {
 		PromptCacheSeed:           extractPromptCacheSeed(c.Request.Header, body),
 		AllowClientToolCacheRoute: allowBuildClientToolCacheRoute(c.Request.Header),
 		GrokTurnIndex:             c.GetHeader("x-grok-turn-idx"),
+		CompactionsRemaining:      normalizeNonNegativeIntHeader(c.GetHeader("x-compactions-remaining")),
+		CompactionAt:              normalizeNonNegativeIntHeader(c.GetHeader("x-compaction-at")),
 		Method:                    c.Request.Method,
 		Path:                      c.Request.URL.Path,
 		Headers:                   c.Request.Header.Clone(),
@@ -372,6 +381,8 @@ func (h *Handler) createMessage(c *gin.Context) {
 		PromptCacheSeed:           extractPromptCacheSeed(c.Request.Header, body),
 		AllowClientToolCacheRoute: allowBuildClientToolCacheRoute(c.Request.Header),
 		GrokTurnIndex:             c.GetHeader("x-grok-turn-idx"),
+		CompactionsRemaining:      normalizeNonNegativeIntHeader(c.GetHeader("x-compactions-remaining")),
+		CompactionAt:              normalizeNonNegativeIntHeader(c.GetHeader("x-compaction-at")),
 		Method:                    c.Request.Method,
 		Path:                      c.Request.URL.Path,
 		Headers:                   c.Request.Header.Clone(),
@@ -765,6 +776,8 @@ func (h *Handler) handleVideoCreate(c *gin.Context, operation, label string) {
 	aspectRatio := ""
 	resolution := ""
 	imageURL := ""
+	lastFrameURL := ""
+	keyframes := []provider.VideoKeyframe{}
 	referenceURLs := []string{}
 	referenceAudios := []string{}
 	videoURL := ""
@@ -799,6 +812,30 @@ func (h *Handler) handleVideoCreate(c *gin.Context, operation, label string) {
 			}
 			imageURL = value
 		}
+		if request.LastFrame != nil {
+			value, ok := parseVideoImage(*request.LastFrame, "last_frame")
+			if !ok {
+				return
+			}
+			lastFrameURL = value
+		}
+		if len(request.Keyframes) > 0 {
+			keyframes = make([]provider.VideoKeyframe, 0, len(request.Keyframes))
+			for i, input := range request.Keyframes {
+				value, ok := parseVideoImage(input.Image, fmt.Sprintf("keyframes[%d].image", i))
+				if !ok {
+					return
+				}
+				if input.TimestampS == nil || *input.TimestampS < 0 || math.IsNaN(*input.TimestampS) || math.IsInf(*input.TimestampS, 0) {
+					writeOpenAIError(c, http.StatusBadRequest, "invalid_request", fmt.Sprintf("keyframes[%d].timestamp_s 必须是非负有限数值", i))
+					return
+				}
+				keyframes = append(keyframes, provider.VideoKeyframe{
+					ImageURL:   value,
+					TimestampS: *input.TimestampS,
+				})
+			}
+		}
 		referenceURLs = make([]string, 0, len(request.ReferenceImages))
 		for _, input := range request.ReferenceImages {
 			value, ok := parseVideoImage(input, "reference_images")
@@ -828,6 +865,17 @@ func (h *Handler) handleVideoCreate(c *gin.Context, operation, label string) {
 			writeOpenAIError(c, http.StatusBadRequest, "invalid_request", fmt.Sprintf("reference_images 不能超过 %d 张", mediadomain.MaxInputImages))
 			return
 		}
+		totalInputImages := len(referenceURLs) + len(keyframes)
+		if imageURL != "" {
+			totalInputImages++
+		}
+		if lastFrameURL != "" {
+			totalInputImages++
+		}
+		if totalInputImages > mediadomain.MaxInputImages {
+			writeOpenAIError(c, http.StatusBadRequest, "invalid_request", fmt.Sprintf("视频输入图片总数不能超过 %d 张", mediadomain.MaxInputImages))
+			return
+		}
 		hasReferenceMode := len(referenceURLs) > 0 || len(referenceAudios) > 0
 		if hasReferenceMode {
 			if prompt == "" {
@@ -839,7 +887,7 @@ func (h *Handler) handleVideoCreate(c *gin.Context, operation, label string) {
 				return
 			}
 		}
-		if prompt == "" && imageURL == "" && !hasReferenceMode {
+		if prompt == "" && imageURL == "" && lastFrameURL == "" && len(keyframes) == 0 && !hasReferenceMode {
 			writeOpenAIError(c, http.StatusBadRequest, "invalid_request", "文本生视频必须提供 prompt；图片生视频可以省略 prompt")
 			return
 		}
@@ -861,8 +909,8 @@ func (h *Handler) handleVideoCreate(c *gin.Context, operation, label string) {
 			return
 		}
 		videoURL = value
-		if request.Image != nil || len(request.ReferenceImages) > 0 || len(request.ReferenceAudios) > 0 {
-			writeOpenAIError(c, http.StatusBadRequest, "invalid_request", label+"不支持 image、reference_images 或 reference_audios")
+		if request.Image != nil || request.LastFrame != nil || len(request.Keyframes) > 0 || len(request.ReferenceImages) > 0 || len(request.ReferenceAudios) > 0 {
+			writeOpenAIError(c, http.StatusBadRequest, "invalid_request", label+"不支持 image、last_frame、keyframes、reference_images 或 reference_audios")
 			return
 		}
 		if strings.TrimSpace(request.AspectRatio) != "" || strings.TrimSpace(request.Resolution) != "" {
@@ -910,7 +958,7 @@ func (h *Handler) handleVideoCreate(c *gin.Context, operation, label string) {
 		RequestID: requestID, ClientKey: clientKey, PublicModel: model,
 		Operation: op,
 		Prompt:    prompt, Duration: duration, AspectRatio: aspectRatio, Resolution: resolution,
-		ImageURL: imageURL, ReferenceURLs: referenceURLs, ReferenceAudios: referenceAudios, VideoURL: videoURL,
+		ImageURL: imageURL, ReferenceURLs: referenceURLs, ReferenceAudios: referenceAudios, LastFrameURL: lastFrameURL, Keyframes: keyframes, VideoURL: videoURL,
 	})
 	if err != nil {
 		writeGatewayError(c, err)
@@ -1160,6 +1208,8 @@ func (h *Handler) handleCreate(c *gin.Context, compact bool) {
 		PromptCacheSeed: extractPromptCacheSeed(c.Request.Header, body), PreviousResponseID: request.PreviousResponseID,
 		AllowClientToolCacheRoute: allowBuildClientToolCacheRoute(c.Request.Header),
 		GrokTurnIndex:             c.GetHeader("x-grok-turn-idx"),
+		CompactionsRemaining:      normalizeNonNegativeIntHeader(c.GetHeader("x-compactions-remaining")),
+		CompactionAt:              normalizeNonNegativeIntHeader(c.GetHeader("x-compaction-at")),
 		Method:                    c.Request.Method,
 		Path:                      c.Request.URL.Path,
 		Headers:                   c.Request.Header.Clone(),
@@ -2093,7 +2143,7 @@ func extractMetadata(data []byte) responseMetadata {
 		return metadata
 	}
 	metadata.Usage = usage.toGatewayUsage(metadata.Model)
-	metadata.cacheCreationInputTokens = usage.CacheCreationInputTokens
+	metadata.cacheCreationInputTokens = max(int64(0), usage.CacheCreationInputTokens)
 	return metadata
 }
 
@@ -2145,49 +2195,49 @@ type responseContextDetailsDTO struct {
 }
 
 func (value responseUsageDTO) toGatewayUsage(responseModel string) gateway.Usage {
-	input := value.InputTokens
+	input := max(int64(0), value.InputTokens)
 	if input == 0 {
-		input = value.InputTokensCamel
+		input = max(int64(0), value.InputTokensCamel)
 	}
 	if input == 0 {
-		input = value.PromptTokens
+		input = max(int64(0), value.PromptTokens)
 	}
-	output := value.OutputTokens
+	output := max(int64(0), value.OutputTokens)
 	if output == 0 {
-		output = value.OutputTokensCamel
+		output = max(int64(0), value.OutputTokensCamel)
 	}
 	if output == 0 {
-		output = value.CompletionTokens
+		output = max(int64(0), value.CompletionTokens)
 	}
-	total := value.TotalTokens
+	total := max(int64(0), value.TotalTokens)
 	if total == 0 {
-		total = value.TotalTokensCamel
+		total = max(int64(0), value.TotalTokensCamel)
 	}
 	if total == 0 {
-		total = input + output
+		total = saturatingUsageSum(input, output)
 	}
 	// Unified cache hits: Responses / Chat Completions / Anthropic Messages
-	cached := value.InputTokensDetails.CachedTokens
+	cached := max(int64(0), value.InputTokensDetails.CachedTokens)
 	if cached == 0 {
-		cached = value.PromptTokensDetails.CachedTokens
+		cached = max(int64(0), value.PromptTokensDetails.CachedTokens)
 	}
 	if cached == 0 {
-		cached = value.CacheReadInputTokens
+		cached = max(int64(0), value.CacheReadInputTokens)
 	}
-	reasoning := value.OutputTokensDetails.ReasoningTokens
+	reasoning := max(int64(0), value.OutputTokensDetails.ReasoningTokens)
 	if reasoning == 0 {
-		reasoning = value.CompletionTokensDetails.ReasoningTokens
+		reasoning = max(int64(0), value.CompletionTokensDetails.ReasoningTokens)
 	}
 	if reasoning == 0 {
-		reasoning = value.OutputTokensDetails.ThinkingTokens
+		reasoning = max(int64(0), value.OutputTokensDetails.ThinkingTokens)
 	}
 	return gateway.Usage{
 		Reported:    true,
 		InputTokens: input, CachedInputTokens: cached,
 		OutputTokens: output, ReasoningTokens: reasoning,
-		TotalTokens: total, CostInUSDTicks: value.CostInUSDTicks,
-		NumSourcesUsed: value.NumSourcesUsed, NumServerSideToolsUsed: value.NumServerSideToolsUsed,
-		ContextInputTokens: value.ContextDetails.InputTokens, ContextOutputTokens: value.ContextDetails.OutputTokens,
+		TotalTokens: total, CostInUSDTicks: max(int64(0), value.CostInUSDTicks),
+		NumSourcesUsed: max(int64(0), value.NumSourcesUsed), NumServerSideToolsUsed: max(int64(0), value.NumServerSideToolsUsed),
+		ContextInputTokens: max(int64(0), value.ContextDetails.InputTokens), ContextOutputTokens: max(int64(0), value.ContextDetails.OutputTokens),
 		ResponseModel: responseModel,
 	}
 }
@@ -2242,11 +2292,30 @@ func mergeGatewayUsage(base, next gateway.Usage) gateway.Usage {
 	return base
 }
 
+// normalizeNonNegativeIntHeader validates optional client-supplied non-negative decimal uint64
+// headers (such as x-compactions-remaining and x-compaction-at). Invalid or empty values are dropped.
+func normalizeNonNegativeIntHeader(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" || len(value) > 20 {
+		return ""
+	}
+	for _, ch := range value {
+		if ch < '0' || ch > '9' {
+			return ""
+		}
+	}
+	if _, err := strconv.ParseUint(value, 10, 64); err != nil {
+		return ""
+	}
+	return value
+}
+
 func copyHeaders(destination, source http.Header) {
 	excluded := map[string]struct{}{
 		"connection": {}, "content-length": {}, "keep-alive": {}, "proxy-authenticate": {},
 		"proxy-authorization": {}, "set-cookie": {}, "te": {}, "trailer": {},
 		"transfer-encoding": {}, "upgrade": {}, "x-models-etag": {},
+		"x-grok-context-window": {}, "x-grok-max-completion-tokens": {},
 	}
 	for _, value := range source.Values("Connection") {
 		for name := range strings.SplitSeq(value, ",") {

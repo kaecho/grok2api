@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -60,6 +62,102 @@ func (a *Adapter) primaryBaseURL() string {
 
 func (a *Adapter) fallbackBaseURL() string {
 	return strings.TrimRight(config.NormalizeBuildFallbackBaseURL(a.config().FallbackBaseURL), "/")
+}
+
+func (a *Adapter) isProxyPlane(targetURL string) bool {
+	return isProxyPlaneURL(targetURL, a.primaryBaseURL(), a.fallbackBaseURL())
+}
+
+func (a *Adapter) isTrustedBuildIncludeRoute(targetURL string) bool {
+	return isTrustedBuildIncludeRouteURL(targetURL, a.primaryBaseURL(), a.fallbackBaseURL())
+}
+
+// isProxyPlaneURL reports whether targetURL addresses the cli-chat-proxy plane
+// (where X-XAI-Token-Auth, x-authenticateresponse, x-userid, and x-email belong)
+// rather than direct api.x.ai (including XAI 403 fallback and XAI video plane).
+func isProxyPlaneURL(targetURL, primaryBaseURL, fallbackBaseURL string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(targetURL))
+	if err != nil || parsed.Host == "" {
+		return false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if isDirectXAIHost(host) {
+		return false
+	}
+	if host == "cli-chat-proxy.grok.com" {
+		return true
+	}
+	if fallbackBaseURL != "" && sameURLOrigin(targetURL, fallbackBaseURL) && !sameURLOrigin(targetURL, primaryBaseURL) {
+		return false
+	}
+	if primaryBaseURL != "" && sameURLOrigin(targetURL, primaryBaseURL) {
+		return true
+	}
+	return isLoopbackHost(host)
+}
+
+// isTrustedBuildIncludeRouteURL reports whether targetURL belongs to a trusted
+// xAI or configured Build proxy route where xAI-specific Responses `include`
+// flags such as "no_inline_citations" are accepted.
+func isTrustedBuildIncludeRouteURL(targetURL, primaryBaseURL, fallbackBaseURL string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(targetURL))
+	if err != nil || parsed.Host == "" {
+		return false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if isDirectXAIHost(host) || host == "x.ai" || strings.HasSuffix(host, ".x.ai") || host == "grok.com" || strings.HasSuffix(host, ".grok.com") || isLoopbackHost(host) {
+		return true
+	}
+	if primaryBaseURL != "" && sameURLOrigin(targetURL, primaryBaseURL) {
+		return true
+	}
+	if fallbackBaseURL != "" && sameURLOrigin(targetURL, fallbackBaseURL) {
+		return true
+	}
+	return false
+}
+
+func isDirectXAIHost(host string) bool {
+	host = strings.ToLower(strings.TrimSpace(host))
+	return host == "api.x.ai" || strings.HasSuffix(host, ".api.x.ai")
+}
+
+func isLoopbackHost(host string) bool {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func normalizedURLOrigin(rawURL string) (string, bool) {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return "", false
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	host := strings.ToLower(parsed.Hostname())
+	if host == "" {
+		return "", false
+	}
+	port := parsed.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port != "" {
+		return scheme + "://" + net.JoinHostPort(host, port), true
+	}
+	if strings.Contains(host, ":") {
+		return scheme + "://[" + host + "]", true
+	}
+	return scheme + "://" + host, true
+}
+
+func sameURLOrigin(left, right string) bool {
+	leftOrigin, leftOK := normalizedURLOrigin(left)
+	rightOrigin, rightOK := normalizedURLOrigin(right)
+	return leftOK && rightOK && leftOrigin == rightOrigin
 }
 
 // isXAIInferenceFallbackCapable 判断该 Build API 操作是否可走 XAI 推理回退。

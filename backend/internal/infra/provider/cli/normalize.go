@@ -203,11 +203,11 @@ func applyBuildResponseDefaults(payload map[string]json.RawMessage) (bool, error
 }
 
 // normalizeBuildReasoningEffortPayload maps client aliases to levels accepted by
-// the selected Grok model. grok-build treats minimal/xhigh/max as distinct wire
-// tiers, so a tier the model's catalog menu lists is forwarded verbatim. Only
-// tiers the model does not offer are folded onto the nearest offered level:
-// minimal -> low, max -> xhigh -> high. Grok 4.5 and unknown models therefore
-// retain the proven defensive xhigh/max -> high behavior.
+// the selected Grok model. grok-build treats none/minimal/xhigh/max as distinct wire
+// tiers, so a tier the model's catalog menu lists is forwarded verbatim. Tiers
+// the model does not offer are folded or omitted cleanly:
+// none -> omitted when unsupported, minimal -> low, max -> xhigh -> high. Grok 4.5
+// and unknown models therefore retain the proven defensive behavior.
 func normalizeBuildReasoningEffortPayload(payload map[string]json.RawMessage, model string) bool {
 	raw, exists := payload["reasoning"]
 	if !exists || isEmptyJSON(raw) {
@@ -239,6 +239,18 @@ func normalizeBuildReasoningEffortPayload(payload map[string]json.RawMessage, mo
 	requested := strings.ToLower(strings.TrimSpace(effort))
 	var normalized string
 	switch requested {
+	case modeldomain.ReasoningEffortNone:
+		if modelSupportsExplicitReasoningNone(model) {
+			normalized = modeldomain.ReasoningEffortNone
+		} else {
+			delete(reasoning, "effort")
+			if len(reasoning) == 0 {
+				delete(payload, "reasoning")
+			} else {
+				payload["reasoning"] = mustJSON(reasoning)
+			}
+			return true
+		}
 	case modeldomain.ReasoningEffortMinimal:
 		normalized = foldBuildReasoningEffort(model, modeldomain.ReasoningEffortMinimal, modeldomain.ReasoningEffortLow)
 	case modeldomain.ReasoningEffortXHigh:
@@ -254,6 +266,69 @@ func normalizeBuildReasoningEffortPayload(payload map[string]json.RawMessage, mo
 	reasoning["effort"] = mustJSON(normalized)
 	payload["reasoning"] = mustJSON(reasoning)
 	return true
+}
+
+func modelSupportsExplicitReasoningNone(model string) bool {
+	if profile, ok := modeldomain.UpstreamProfile(model); ok && len(profile.ReasoningEfforts) > 0 {
+		for _, level := range profile.ReasoningEfforts {
+			if level == modeldomain.ReasoningEffortNone {
+				return true
+			}
+		}
+		return false
+	}
+	levels := modeldomain.SupportedReasoningEfforts(model)
+	if len(levels) < 2 {
+		return false
+	}
+	for _, level := range levels {
+		if level == modeldomain.ReasoningEffortNone {
+			return true
+		}
+	}
+	return false
+}
+
+// applyBuildNoInlineCitationsInclude appends "no_inline_citations" (deduped) on
+// trusted xAI/proxy Responses routes when the model catalog advertises
+// supports_backend_search or hosted web_search/x_search tools are present,
+// matching xai-grok-sampler client.rs.
+func applyBuildNoInlineCitationsInclude(body []byte, model string) ([]byte, error) {
+	if len(body) == 0 {
+		return body, nil
+	}
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(body, &payload); err != nil || payload == nil {
+		return body, nil
+	}
+	shouldAdd := false
+	if profile, ok := modeldomain.UpstreamProfile(model); ok && profile.SupportsBackendSearch {
+		shouldAdd = true
+	}
+	if !shouldAdd {
+		if tools, err := buildCacheRouteTools(payload); err == nil {
+			if hasBuildCacheToolType(tools, "web_search") || hasBuildCacheToolType(tools, "x_search") {
+				shouldAdd = true
+			}
+		}
+	}
+	if !shouldAdd {
+		return body, nil
+	}
+	var includes []string
+	if raw, exists := payload["include"]; exists && !isEmptyJSON(raw) {
+		if err := json.Unmarshal(raw, &includes); err != nil {
+			return nil, fmt.Errorf("解析 Build include: %w", err)
+		}
+	}
+	for _, value := range includes {
+		if value == "no_inline_citations" || value == "inline_citations" {
+			return body, nil
+		}
+	}
+	includes = append(includes, "no_inline_citations")
+	payload["include"] = mustJSON(includes)
+	return json.Marshal(payload)
 }
 
 // foldBuildReasoningEffort returns the first candidate tier the model offers,

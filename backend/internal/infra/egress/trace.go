@@ -32,6 +32,7 @@ type accountIDContextKey struct{}
 type stickyUUIDContextKey struct{}
 type egressNodeContextKey struct{}
 type qualityProbeContextKey struct{}
+type forceHTTP1ContextKey struct{}
 
 // WithAccount passes a stable Provider account identity to the egress layer. It is used only to render
 // authentication usernames for sticky proxies such as Resin and is never written to upstream headers or audit.
@@ -143,6 +144,25 @@ func qualityProbeFromContext(ctx context.Context) bool {
 		return false
 	}
 	value, _ := ctx.Value(qualityProbeContextKey{}).(bool)
+	return value
+}
+
+// WithForceHTTP1 marks a Build request context to escape pooled HTTP/2
+// connections and execute over a fresh, pool-less HTTP/1.1 transport.
+func WithForceHTTP1(ctx context.Context) context.Context {
+	if ctx == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, forceHTTP1ContextKey{}, true)
+}
+
+// ForceHTTP1FromContext reports whether the request context instructs Build
+// egress to execute over a pool-less HTTP/1.1-only transport.
+func ForceHTTP1FromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	value, _ := ctx.Value(forceHTTP1ContextKey{}).(bool)
 	return value
 }
 

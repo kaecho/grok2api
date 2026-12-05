@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/chenyme/grok2api/backend/internal/infra/config"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 )
 
@@ -37,10 +38,11 @@ type oauthClient struct {
 	deviceURL string
 	tokenURL  string
 	version   func() string
+	userAgent func() string
 }
 
-func newOAuthClient(httpClient *http.Client, version func() string) *oauthClient {
-	return &oauthClient{http: httpClient, clientID: defaultOAuthClientID, scope: defaultOAuthScope, deviceURL: defaultDeviceURL, tokenURL: defaultTokenURL, version: version}
+func newOAuthClient(httpClient *http.Client, version, userAgent func() string) *oauthClient {
+	return &oauthClient{http: httpClient, clientID: defaultOAuthClientID, scope: defaultOAuthScope, deviceURL: defaultDeviceURL, tokenURL: defaultTokenURL, version: version, userAgent: userAgent}
 }
 
 func (c *oauthClient) startDevice(ctx context.Context) (provider.DeviceAuthorization, error) {
@@ -99,8 +101,7 @@ func (c *oauthClient) exchange(ctx context.Context, form url.Values, fallbackRef
 	if err != nil {
 		return tokenPayload{}, err
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", "application/json")
+	c.applyCommonHeaders(req)
 	if deviceFlow {
 		c.applyDeviceHeaders(req)
 	}
@@ -308,8 +309,7 @@ func (c *oauthClient) postForm(ctx context.Context, endpoint string, form url.Va
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", "application/json")
+	c.applyCommonHeaders(req)
 	if deviceFlow {
 		c.applyDeviceHeaders(req)
 	}
@@ -326,6 +326,19 @@ func (c *oauthClient) postForm(ctx context.Context, endpoint string, form url.Va
 		return fmt.Errorf("xAI OAuth 返回 %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return json.Unmarshal(body, output)
+}
+
+func (c *oauthClient) applyCommonHeaders(req *http.Request) {
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	userAgent := ""
+	if c.userAgent != nil {
+		userAgent = strings.TrimSpace(c.userAgent())
+	}
+	if userAgent == "" {
+		userAgent = config.RecommendedBuildUserAgent
+	}
+	req.Header.Set("User-Agent", userAgent)
 }
 
 func (c *oauthClient) applyDeviceHeaders(req *http.Request) {

@@ -489,7 +489,7 @@ func isAllowedDiagnosticHeader(name string) bool {
 		return true
 	}
 	switch name {
-	case "content-length", "content-type", "date", "retry-after", "server", "cf-ray", "request-id", "traceparent", "tracestate", "via", "x-correlation-id", "x-request-id", "x-grok2api-compatibility-warnings":
+	case "content-length", "content-type", "date", "retry-after", "server", "cf-ray", "request-id", "traceparent", "tracestate", "via", "x-correlation-id", "x-request-id", "x-grok-context-window", "x-grok-max-completion-tokens", "x-grok2api-compatibility-warnings":
 		return true
 	default:
 		return false

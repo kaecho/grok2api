@@ -590,6 +590,7 @@ func newCompactionTestAdapter(t *testing.T) (*Adapter, string) {
 		BaseURL: "https://build.test/v1", ClientVersion: "0.2.110",
 		ClientIdentifier: "grok-shell", TokenAuth: "xai-grok-cli", UserAgent: "grok-shell/0.2.110 (linux; x86_64)",
 	}, cipher)
+	adapter.settingsEncodings.SetDisabled(true)
 	return adapter, encrypted
 }
 

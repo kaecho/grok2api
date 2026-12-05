@@ -1429,3 +1429,306 @@ func assertAnthropicThinkingUsageEventPlacement(t *testing.T, stream []byte, wan
 		t.Fatalf("missing Anthropic usage events: message_start=%t message_delta=%t", seenStart, seenDelta)
 	}
 }
+
+func TestConvertResponsesIncompleteDetailsNonStreaming(t *testing.T) {
+	tests := []struct {
+		name             string
+		status           string
+		incompleteReason string
+		wantChatFinish   string
+		wantMessagesStop string
+	}{
+		{name: "max_output_tokens", status: "incomplete", incompleteReason: "max_output_tokens", wantChatFinish: "length", wantMessagesStop: "max_tokens"},
+		{name: "max_prompt_tokens", status: "incomplete", incompleteReason: "max_prompt_tokens", wantChatFinish: "length", wantMessagesStop: "max_tokens"},
+		{name: "max_time_limit", status: "incomplete", incompleteReason: "max_time_limit", wantChatFinish: "length", wantMessagesStop: "max_tokens"},
+		{name: "content_filter", status: "incomplete", incompleteReason: "content_filter", wantChatFinish: "content_filter", wantMessagesStop: "refusal"},
+		{name: "unknown_incomplete_reason", status: "incomplete", incompleteReason: "provider_budget_limit", wantChatFinish: "length", wantMessagesStop: "max_tokens"},
+		{name: "empty_reason_incomplete_status", status: "incomplete", incompleteReason: "", wantChatFinish: "length", wantMessagesStop: "max_tokens"},
+		{name: "max_prompt_tokens_omitted_status", status: "", incompleteReason: "max_prompt_tokens", wantChatFinish: "length", wantMessagesStop: "max_tokens"},
+		{name: "max_time_limit_omitted_status", status: "", incompleteReason: "max_time_limit", wantChatFinish: "length", wantMessagesStop: "max_tokens"},
+		{name: "content_filter_omitted_status", status: "", incompleteReason: "content_filter", wantChatFinish: "content_filter", wantMessagesStop: "refusal"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			envelope := map[string]any{
+				"id":     "resp_inc",
+				"model":  "grok-4.6",
+				"status": test.status,
+				"output": []any{
+					map[string]any{"type": "message", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": "partial"}}},
+				},
+				"usage": map[string]any{
+					"input_tokens":      100,
+					"output_tokens":     20,
+					"total_tokens":      120,
+					"cost_in_usd_ticks": 4200,
+					"context_details":   map[string]any{"input_tokens": 90, "output_tokens": 18},
+				},
+			}
+			if test.incompleteReason != "" {
+				envelope["incomplete_details"] = map[string]any{"reason": test.incompleteReason}
+			}
+			body, err := json.Marshal(envelope)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			chatData, err := ConvertResponseJSON(body, OperationChat)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var chat map[string]any
+			if err := json.Unmarshal(chatData, &chat); err != nil {
+				t.Fatal(err)
+			}
+			choice := chat["choices"].([]any)[0].(map[string]any)
+			if choice["finish_reason"] != test.wantChatFinish {
+				t.Fatalf("chat finish_reason = %#v, want %q", choice["finish_reason"], test.wantChatFinish)
+			}
+
+			messagesData, err := ConvertResponseJSON(body, OperationMessages)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var messages map[string]any
+			if err := json.Unmarshal(messagesData, &messages); err != nil {
+				t.Fatal(err)
+			}
+			if messages["stop_reason"] != test.wantMessagesStop {
+				t.Fatalf("messages stop_reason = %#v, want %q", messages["stop_reason"], test.wantMessagesStop)
+			}
+		})
+	}
+}
+
+func TestConvertResponsesIncompleteDetailsStreaming(t *testing.T) {
+	tests := []struct {
+		name             string
+		terminalEvent    string
+		status           string
+		incompleteReason string
+		wantChatFinish   string
+		wantMessagesStop string
+	}{
+		{name: "max_output_tokens", terminalEvent: "response.incomplete", status: "incomplete", incompleteReason: "max_output_tokens", wantChatFinish: "length", wantMessagesStop: "max_tokens"},
+		{name: "max_prompt_tokens", terminalEvent: "response.incomplete", status: "incomplete", incompleteReason: "max_prompt_tokens", wantChatFinish: "length", wantMessagesStop: "max_tokens"},
+		{name: "max_time_limit", terminalEvent: "response.incomplete", status: "incomplete", incompleteReason: "max_time_limit", wantChatFinish: "length", wantMessagesStop: "max_tokens"},
+		{name: "content_filter", terminalEvent: "response.incomplete", status: "incomplete", incompleteReason: "content_filter", wantChatFinish: "content_filter", wantMessagesStop: "refusal"},
+		{name: "max_time_limit_without_status", terminalEvent: "response.incomplete", status: "", incompleteReason: "max_time_limit", wantChatFinish: "length", wantMessagesStop: "max_tokens"},
+		{name: "max_prompt_tokens_on_completed_event", terminalEvent: "response.completed", status: "completed", incompleteReason: "max_prompt_tokens", wantChatFinish: "length", wantMessagesStop: "max_tokens"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			respObj := map[string]any{
+				"id":    "resp_stream_inc",
+				"model": "grok-4.6",
+				"usage": map[string]any{
+					"input_tokens":      1000,
+					"output_tokens":     250,
+					"total_tokens":      1250,
+					"cost_in_usd_ticks": 15000,
+					"context_details":   map[string]any{"input_tokens": 800, "output_tokens": 200},
+				},
+			}
+			if test.status != "" {
+				respObj["status"] = test.status
+			}
+			if test.incompleteReason != "" {
+				respObj["incomplete_details"] = map[string]any{"reason": test.incompleteReason}
+			}
+			terminalPayload, err := json.Marshal(map[string]any{
+				"type":     test.terminalEvent,
+				"response": respObj,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream := strings.Join([]string{
+				`event: response.created`,
+				`data: {"type":"response.created","response":{"id":"resp_stream_inc","model":"grok-4.6","status":"in_progress"}}`, "",
+				`event: response.output_text.delta`,
+				`data: {"type":"response.output_text.delta","delta":"partial"}`, "",
+				"event: " + test.terminalEvent,
+				"data: " + string(terminalPayload), "", "",
+			}, "\n")
+
+			chatBytes, err := io.ReadAll(ConvertResponseStream(io.NopCloser(strings.NewReader(stream)), OperationChat))
+			if err != nil {
+				t.Fatal(err)
+			}
+			chatText := string(chatBytes)
+			if !strings.Contains(chatText, `"finish_reason":"`+test.wantChatFinish+`"`) {
+				t.Fatalf("chat stream missing finish_reason=%q:\n%s", test.wantChatFinish, chatText)
+			}
+			if !strings.Contains(chatText, `"total_tokens":1250`) || !strings.Contains(chatText, `"cost_in_usd_ticks":15000`) || !strings.Contains(chatText, `"context_details":{"input_tokens":800,"output_tokens":200}`) {
+				t.Fatalf("chat stream usage mismatch:\n%s", chatText)
+			}
+
+			messagesBytes, err := io.ReadAll(ConvertResponseStream(io.NopCloser(strings.NewReader(stream)), OperationMessages))
+			if err != nil {
+				t.Fatal(err)
+			}
+			messagesText := string(messagesBytes)
+			if !strings.Contains(messagesText, `"stop_reason":"`+test.wantMessagesStop+`"`) {
+				t.Fatalf("messages stream missing stop_reason=%q:\n%s", test.wantMessagesStop, messagesText)
+			}
+			if !strings.Contains(messagesText, `"cost_in_usd_ticks":15000`) || !strings.Contains(messagesText, `"context_details":{"input_tokens":800,"output_tokens":200}`) {
+				t.Fatalf("messages stream usage mismatch:\n%s", messagesText)
+			}
+		})
+	}
+}
+
+func TestConvertResponsesIncompleteWithErrorEmitsNormalizedStreamError(t *testing.T) {
+	stream := strings.Join([]string{
+		`event: response.created`,
+		`data: {"type":"response.created","response":{"id":"resp_ctx","model":"grok-4.6","status":"in_progress"}}`, "",
+		`event: response.incomplete`,
+		`data: {"type":"response.incomplete","response":{"id":"resp_ctx","status":"incomplete","incomplete_details":{"reason":"max_prompt_tokens"},"error":{"code":"context_length_exceeded","message":"prompt exceeds context window"}}}`, "", "",
+	}, "\n")
+
+	chatBytes, err := io.ReadAll(ConvertResponseStream(io.NopCloser(strings.NewReader(stream)), OperationChat))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text := string(chatBytes); !strings.Contains(text, `"code":"context_length_exceeded"`) || !strings.Contains(text, `"message":"prompt exceeds context window"`) || strings.Contains(text, `"finish_reason":"stop"`) {
+		t.Fatalf("chat error incomplete stream = %s", text)
+	}
+
+	messagesBytes, err := io.ReadAll(ConvertResponseStream(io.NopCloser(strings.NewReader(stream)), OperationMessages))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text := string(messagesBytes); !strings.Contains(text, `"type":"invalid_request_error"`) || !strings.Contains(text, `"message":"prompt exceeds context window"`) || strings.Contains(text, "event: message_stop") {
+		t.Fatalf("messages error incomplete stream = %s", text)
+	}
+}
+
+func TestConvertResponsesJSONToMessagesNormalizesXAIContextErrors(t *testing.T) {
+	for _, code := range []string{"context_length_exceeded", "exceed_context_size_error", "max_prompt_tokens", "payload_too_large", "request_too_large", "invalid_image"} {
+		t.Run(code, func(t *testing.T) {
+			data, err := ConvertResponseJSON([]byte(`{"error":{"code":"`+code+`","message":"too big"}}`), OperationMessages)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var response map[string]any
+			if err := json.Unmarshal(data, &response); err != nil {
+				t.Fatal(err)
+			}
+			errObj := response["error"].(map[string]any)
+			if errObj["type"] != "invalid_request_error" {
+				t.Fatalf("code=%s mapped to %#v, want invalid_request_error", code, errObj)
+			}
+		})
+	}
+}
+
+func TestConvertResponsesUsageCostTicksAndContextDetails(t *testing.T) {
+	t.Run("omits non-positive cost ticks and empty context details", func(t *testing.T) {
+		body := []byte(`{
+			"id":"resp_zero","model":"grok-4.6","status":"completed",
+			"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],
+			"usage":{"input_tokens":10,"output_tokens":5,"cost_in_usd_ticks":-500,"context_details":{"input_tokens":0,"output_tokens":-3}}
+		}`)
+
+		chatData, err := ConvertResponseJSON(body, OperationChat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var chat map[string]any
+		_ = json.Unmarshal(chatData, &chat)
+		chatUsage := chat["usage"].(map[string]any)
+		if chatUsage["total_tokens"] != float64(15) {
+			t.Fatalf("chat total_tokens = %#v, want 15", chatUsage["total_tokens"])
+		}
+		if _, exists := chatUsage["cost_in_usd_ticks"]; exists {
+			t.Fatalf("non-positive cost_in_usd_ticks should be omitted: %#v", chatUsage)
+		}
+		if _, exists := chatUsage["context_details"]; exists {
+			t.Fatalf("non-positive context_details should be omitted: %#v", chatUsage)
+		}
+
+		messagesData, err := ConvertResponseJSON(body, OperationMessages)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var messages map[string]any
+		_ = json.Unmarshal(messagesData, &messages)
+		messagesUsage := messages["usage"].(map[string]any)
+		if _, exists := messagesUsage["cost_in_usd_ticks"]; exists {
+			t.Fatalf("non-positive cost_in_usd_ticks should be omitted in messages: %#v", messagesUsage)
+		}
+		if _, exists := messagesUsage["context_details"]; exists {
+			t.Fatalf("non-positive context_details should be omitted in messages: %#v", messagesUsage)
+		}
+	})
+
+	t.Run("preserves cumulative total_tokens alongside context_details and large int64 cost ticks", func(t *testing.T) {
+		body := []byte(`{
+			"id":"resp_ctx","model":"grok-4.6","status":"completed",
+			"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],
+			"usage":{
+				"input_tokens":1000,"output_tokens":200,
+				"cost_in_usd_ticks":9007199254740993,
+				"context_details":{"input_tokens":600,"output_tokens":100}
+			}
+		}`)
+
+		chatData, err := ConvertResponseJSON(body, OperationChat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(chatData), `"cost_in_usd_ticks":9007199254740993`) {
+			t.Fatalf("large cost_in_usd_ticks precision lost: %s", chatData)
+		}
+		var chat map[string]any
+		_ = json.Unmarshal(chatData, &chat)
+		chatUsage := chat["usage"].(map[string]any)
+		if chatUsage["prompt_tokens"] != float64(1000) || chatUsage["completion_tokens"] != float64(200) || chatUsage["total_tokens"] != float64(1200) {
+			t.Fatalf("cumulative chat totals must not be clobbered by context_details: %#v", chatUsage)
+		}
+		ctxDetails := chatUsage["context_details"].(map[string]any)
+		if ctxDetails["input_tokens"] != float64(600) || ctxDetails["output_tokens"] != float64(100) {
+			t.Fatalf("context_details = %#v", ctxDetails)
+		}
+
+		messagesData, err := ConvertResponseJSON(body, OperationMessages)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(messagesData), `"cost_in_usd_ticks":9007199254740993`) {
+			t.Fatalf("large cost_in_usd_ticks precision lost in messages: %s", messagesData)
+		}
+		var messages map[string]any
+		_ = json.Unmarshal(messagesData, &messages)
+		messagesUsage := messages["usage"].(map[string]any)
+		if messagesUsage["input_tokens"] != float64(1000) || messagesUsage["output_tokens"] != float64(200) {
+			t.Fatalf("messages token counts must not be clobbered by context_details: %#v", messagesUsage)
+		}
+		msgCtxDetails := messagesUsage["context_details"].(map[string]any)
+		if msgCtxDetails["input_tokens"] != float64(600) || msgCtxDetails["output_tokens"] != float64(100) {
+			t.Fatalf("messages context_details = %#v", msgCtxDetails)
+		}
+	})
+
+	t.Run("streaming merge ignores non-positive overwrites and refreshes total_tokens when output grows", func(t *testing.T) {
+		stream := strings.Join([]string{
+			`event: response.created`,
+			`data: {"type":"response.created","response":{"id":"resp_merge","model":"grok-4.6","status":"in_progress","usage":{"input_tokens":100,"output_tokens":10,"total_tokens":110,"cost_in_usd_ticks":5000,"context_details":{"input_tokens":95,"output_tokens":8}}}}`, "",
+			`event: response.in_progress`,
+			`data: {"type":"response.in_progress","response":{"usage":{"cost_in_usd_ticks":-10,"context_details":{"input_tokens":-1,"output_tokens":0}}}}`, "",
+			`event: response.completed`,
+			`data: {"type":"response.completed","response":{"id":"resp_merge","model":"grok-4.6","status":"completed","usage":{"input_tokens":100,"output_tokens":45,"context_details":{"input_tokens":95,"output_tokens":40}}}}`, "", "",
+		}, "\n")
+
+		chatBytes, err := io.ReadAll(ConvertResponseStream(io.NopCloser(strings.NewReader(stream)), OperationChat))
+		if err != nil {
+			t.Fatal(err)
+		}
+		chatText := string(chatBytes)
+		if !strings.Contains(chatText, `"total_tokens":145`) || !strings.Contains(chatText, `"cost_in_usd_ticks":5000`) || !strings.Contains(chatText, `"context_details":{"input_tokens":95,"output_tokens":40}`) {
+			t.Fatalf("chat merged streaming usage unexpected:\n%s", chatText)
+		}
+	})
+}

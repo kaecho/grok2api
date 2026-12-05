@@ -38,22 +38,35 @@ func messagesResponse(value parsedResponse, options ResponseOptions) map[string]
 		}
 		content = append(content, map[string]any{"type": "tool_use", "id": anthropicToolUseID(call.CallID), "name": call.Name, "input": input})
 	}
-	stopReason := "end_turn"
-	if len(value.Calls) > 0 {
-		// Client tools still pause the turn. Hosted web_search does not.
-		stopReason = "tool_use"
-	} else if value.StopSequence != "" {
-		stopReason = "stop_sequence"
-	} else if value.Refusal != "" {
-		stopReason = "refusal"
-	} else if value.Status == "incomplete" {
-		stopReason = "max_tokens"
-	}
+	stopReason := messagesStopReason(len(value.Calls) > 0, value.StopSequence, value.Refusal != "", value.Status, value.IncompleteReason)
 	return map[string]any{
 		"id": anthropicMessageID(value.ID), "type": "message", "role": "assistant",
 		"model": value.Model, "content": content, "stop_reason": stopReason, "stop_sequence": nullableAnthropicString(value.StopSequence),
 		"usage": anthropicUsage(value.Usage, webSearchRequestCount(webSearch)),
 	}
+}
+
+func messagesStopReason(hasCalls bool, stopSequence string, refused bool, status, incompleteReason string) string {
+	if hasCalls {
+		// Client tools still pause the turn. Hosted web_search does not.
+		return "tool_use"
+	}
+	if stopSequence != "" {
+		return "stop_sequence"
+	}
+	if refused {
+		return "refusal"
+	}
+	switch strings.ToLower(strings.TrimSpace(incompleteReason)) {
+	case "content_filter":
+		return "refusal"
+	case "max_output_tokens", "max_prompt_tokens", "max_time_limit":
+		return "max_tokens"
+	}
+	if strings.EqualFold(strings.TrimSpace(status), "incomplete") {
+		return "max_tokens"
+	}
+	return "end_turn"
 }
 
 func applyStopSequences(text string, sequences []string) (string, string) {
@@ -115,14 +128,9 @@ func anthropicUsage(value responseUsage, webSearchRequests int) map[string]any {
 		// Anthropic Messages names the internal-reasoning breakdown
 		// output_tokens_details.thinking_tokens. Grok Build Responses supplies the
 		// same quantity as output_tokens_details.reasoning_tokens.
-		"output_tokens_details":      map[string]any{"thinking_tokens": thinkingTokens},
-		"cost_in_usd_ticks":          value.CostInUSDTicks,
-		"num_sources_used":           value.NumSourcesUsed,
-		"num_server_side_tools_used": value.NumServerSideToolsUsed,
-		"context_details": map[string]any{
-			"input_tokens": value.ContextDetails.InputTokens, "output_tokens": value.ContextDetails.OutputTokens,
-		},
+		"output_tokens_details": map[string]any{"thinking_tokens": thinkingTokens},
 	}
+	appendUpstreamUsageExtensions(usage, value)
 	if webSearchRequests > 0 {
 		usage["server_tool_use"] = map[string]any{"web_search_requests": webSearchRequests}
 	}
@@ -155,7 +163,9 @@ func normalizeAnthropicErrorType(object map[string]any) string {
 		case "invalid_request_error", "authentication_error", "billing_error", "permission_error",
 			"not_found_error", "rate_limit_error", "timeout_error", "overloaded_error", "api_error":
 			return strings.ToLower(strings.TrimSpace(value))
-		case "unsupported_parameter", "invalid_parameter", "bad_request", "invalid_request":
+		case "unsupported_parameter", "invalid_parameter", "bad_request", "invalid_request",
+			"context_length_exceeded", "exceed_context_size_error", "max_prompt_tokens",
+			"payload_too_large", "request_too_large", "invalid_image":
 			return "invalid_request_error"
 		case "unauthorized", "authentication_failed":
 			return "authentication_error"

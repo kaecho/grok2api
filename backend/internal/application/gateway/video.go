@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -56,6 +57,10 @@ type VideoInput struct {
 	ReferenceURLs []string
 	// ReferenceAudios are preset voice_ids for reference-to-video.
 	ReferenceAudios []string
+	// LastFrameURL is the optional ending frame image (official "last_frame").
+	LastFrameURL string
+	// Keyframes are optional timestamped frame guidance entries (official "keyframes").
+	Keyframes []provider.VideoKeyframe
 	// VideoURL is required for edit/extend (official "video").
 	VideoURL string
 }
@@ -78,6 +83,8 @@ func (s *Service) CreateVideo(ctx context.Context, input VideoInput) (media.Job,
 	}
 	if operation == provider.VideoOperationGenerate {
 		hasImage := strings.TrimSpace(input.ImageURL) != ""
+		hasLastFrame := strings.TrimSpace(input.LastFrameURL) != ""
+		hasKeyframes := len(input.Keyframes) > 0
 		hasRefs := len(input.ReferenceURLs) > 0
 		hasRefAudio := len(input.ReferenceAudios) > 0
 		if hasImage && (hasRefs || hasRefAudio) {
@@ -91,13 +98,16 @@ func (s *Service) CreateVideo(ctx context.Context, input VideoInput) (media.Job,
 				return media.Job{}, fmt.Errorf("参考图视频 resolution 最高 720p")
 			}
 		}
-		if len(input.Prompt) == 0 && !hasImage && !hasRefs && !hasRefAudio {
+		if len(input.Prompt) == 0 && !hasImage && !hasLastFrame && !hasKeyframes && !hasRefs && !hasRefAudio {
 			return media.Job{}, fmt.Errorf("文本生视频必须提供 prompt；图片生视频可以省略 prompt")
 		}
 		if strings.TrimSpace(input.VideoURL) != "" {
 			return media.Job{}, fmt.Errorf("视频生成不支持 video 输入")
 		}
 		if err := validateVideoReferenceAudios(input.ReferenceAudios); err != nil {
+			return media.Job{}, err
+		}
+		if err := validateVideoKeyframes(input.Keyframes); err != nil {
 			return media.Job{}, err
 		}
 	} else {
@@ -107,8 +117,8 @@ func (s *Service) CreateVideo(ctx context.Context, input VideoInput) (media.Job,
 		if strings.TrimSpace(input.VideoURL) == "" {
 			return media.Job{}, fmt.Errorf("视频编辑/延长必须提供 video")
 		}
-		if strings.TrimSpace(input.ImageURL) != "" || len(input.ReferenceURLs) > 0 || len(input.ReferenceAudios) > 0 {
-			return media.Job{}, fmt.Errorf("视频编辑/延长不支持 image、reference_images 或 reference_audios")
+		if strings.TrimSpace(input.ImageURL) != "" || strings.TrimSpace(input.LastFrameURL) != "" || len(input.Keyframes) > 0 || len(input.ReferenceURLs) > 0 || len(input.ReferenceAudios) > 0 {
+			return media.Job{}, fmt.Errorf("视频编辑/延长不支持 image、last_frame、keyframes、reference_images 或 reference_audios")
 		}
 		if operation == provider.VideoOperationEdit && input.Duration != 0 {
 			return media.Job{}, fmt.Errorf("视频编辑不支持 duration")
@@ -138,11 +148,21 @@ func (s *Service) CreateVideo(ctx context.Context, input VideoInput) (media.Job,
 	if err != nil {
 		return media.Job{}, err
 	}
-	routes, err = routesForVideoParameters(routes, operation, input.Resolution, strings.TrimSpace(input.ImageURL) != "", len(input.ReferenceURLs), input.Duration)
+	hasLastFrame := strings.TrimSpace(input.LastFrameURL) != ""
+	hasKeyframes := len(input.Keyframes) > 0
+	hasFrameImage := strings.TrimSpace(input.ImageURL) != "" || hasLastFrame || hasKeyframes
+	routes, err = routesForVideoParameters(routes, operation, input.Resolution, hasFrameImage, len(input.ReferenceURLs), input.Duration)
 	if err != nil {
 		return media.Job{}, err
 	}
-	allRefs := videoInputReferences(input.ImageURL, input.ReferenceURLs)
+	routes, err = routesForVideoFrameControls(routes, operation, hasLastFrame, hasKeyframes)
+	if err != nil {
+		return media.Job{}, err
+	}
+	allRefs := videoInputReferencesExtended(input.ImageURL, input.ReferenceURLs, input.LastFrameURL, input.Keyframes)
+	if len(allRefs) > media.MaxInputImages {
+		return media.Job{}, fmt.Errorf("%w: 视频输入图片总数不能超过 %d 张", ErrVideoParameterInvalid, media.MaxInputImages)
+	}
 	if err := s.validateVideoInputReferences(ctx, allRefs, "image"); err != nil {
 		return media.Job{}, err
 	}
@@ -151,7 +171,7 @@ func (s *Service) CreateVideo(ctx context.Context, input VideoInput) (media.Job,
 			return media.Job{}, err
 		}
 	}
-	inputJSON, err := encodeVideoInputFull(operation, input.ImageURL, input.ReferenceURLs, input.ReferenceAudios, input.VideoURL)
+	inputJSON, err := encodeVideoInputExtended(operation, input.ImageURL, input.ReferenceURLs, input.ReferenceAudios, input.LastFrameURL, input.Keyframes, input.VideoURL)
 	if err != nil {
 		return media.Job{}, err
 	}
@@ -226,6 +246,24 @@ func routesForVideoParameters(routes []model.Route, operation provider.VideoOper
 	}
 	if len(compatible) == 0 && firstErr != nil {
 		return nil, firstErr
+	}
+	return compatible, nil
+}
+
+// routesForVideoFrameControls narrows candidate routes to providers whose upstream
+// video contract actually serializes last_frame / keyframes (currently Build).
+func routesForVideoFrameControls(routes []model.Route, operation provider.VideoOperation, hasLastFrame, hasKeyframes bool) ([]model.Route, error) {
+	if operation != provider.VideoOperationGenerate || (!hasLastFrame && !hasKeyframes) || len(routes) == 0 {
+		return routes, nil
+	}
+	compatible := make([]model.Route, 0, len(routes))
+	for _, candidate := range routes {
+		if candidate.Provider == account.ProviderBuild {
+			compatible = append(compatible, candidate)
+		}
+	}
+	if len(compatible) == 0 {
+		return nil, fmt.Errorf("%w: last_frame 与 keyframes 当前仅支持 Build Provider", ErrVideoOperationUnsupported)
 	}
 	return compatible, nil
 }
@@ -514,7 +552,7 @@ func (s *Service) runVideoJob(parent context.Context, job media.Job, route model
 	if operation == "" {
 		operation = decodeVideoOperation(job.InputJSON)
 	}
-	imageURL, referenceURLs, referenceAudios, videoURL, err := s.resolveVideoJobInputs(ctx, operation, job.InputJSON)
+	imageURL, referenceURLs, referenceAudios, lastFrameURL, keyframes, videoURL, err := s.resolveVideoJobInputsExtended(ctx, operation, job.InputJSON)
 	if err != nil {
 		s.failVideoJob(parent, job, "input_unavailable", err, 0, nil)
 		return
@@ -624,7 +662,7 @@ func (s *Service) runVideoJob(parent context.Context, job media.Job, route model
 			Credential: lease.Credential, Billing: lease.Billing, JobID: job.ID, Model: route.UpstreamModel,
 			Operation: operation,
 			Prompt:    job.Prompt, Duration: duration, AspectRatio: aspectRatio, Resolution: resolution,
-			ImageURL: imageURL, ReferenceURLs: referenceURLs, ReferenceAudios: referenceAudios, VideoURL: videoURL,
+			ImageURL: imageURL, ReferenceURLs: referenceURLs, ReferenceAudios: referenceAudios, LastFrameURL: lastFrameURL, Keyframes: keyframes, VideoURL: videoURL,
 			Progress: func(value int) {
 				value = min(99, max(1, value))
 				if value-lastProgress < 5 {
@@ -741,6 +779,9 @@ func (s *Service) runVideoJob(parent context.Context, job media.Job, route model
 	defer lease.Release()
 
 	// Provider 已消费请求体，尽早释放 Base64 物化名额和大字符串。
+	imageURL = ""
+	lastFrameURL = ""
+	keyframes = nil
 	referenceURLs = nil
 	releaseInputSlot()
 
@@ -1050,6 +1091,10 @@ func encodeVideoInput(imageURL string, referenceURLs []string) (string, error) {
 }
 
 func encodeVideoInputFull(operation provider.VideoOperation, imageURL string, referenceURLs []string, referenceAudios []string, videoURL string) (string, error) {
+	return encodeVideoInputExtended(operation, imageURL, referenceURLs, referenceAudios, "", nil, videoURL)
+}
+
+func encodeVideoInputExtended(operation provider.VideoOperation, imageURL string, referenceURLs []string, referenceAudios []string, lastFrameURL string, keyframes []provider.VideoKeyframe, videoURL string) (string, error) {
 	payload := map[string]any{}
 	if operation == "" {
 		operation = provider.VideoOperationGenerate
@@ -1059,6 +1104,13 @@ func encodeVideoInputFull(operation provider.VideoOperation, imageURL string, re
 	}
 	if value := strings.TrimSpace(imageURL); value != "" {
 		payload["image_url"] = value
+	}
+	if value := strings.TrimSpace(lastFrameURL); value != "" {
+		payload["last_frame_url"] = value
+	}
+	normalizedKeyframes := normalizeVideoKeyframes(keyframes)
+	if len(normalizedKeyframes) > 0 {
+		payload["keyframes"] = normalizedKeyframes
 	}
 	refs := make([]string, 0, len(referenceURLs))
 	for _, raw := range referenceURLs {
@@ -1078,7 +1130,7 @@ func encodeVideoInputFull(operation provider.VideoOperation, imageURL string, re
 	}
 	// Keep a combined image_urls field for older readers/tools that only
 	// understand the pre-split shape. New workers prefer image_url/reference_urls.
-	combined := videoInputReferences(imageURL, referenceURLs)
+	combined := videoInputReferencesExtended(imageURL, referenceURLs, lastFrameURL, normalizedKeyframes)
 	if len(combined) > 0 {
 		payload["image_urls"] = combined
 	}
@@ -1093,8 +1145,8 @@ func encodeVideoInputFull(operation provider.VideoOperation, imageURL string, re
 }
 
 func decodeVideoInput(value string) []string {
-	imageURL, refs, videoURL := decodeVideoInputFull(value)
-	values := videoInputReferences(imageURL, refs)
+	imageURL, refs, _, lastFrameURL, keyframes, videoURL := decodeVideoInputExtended(value)
+	values := videoInputReferencesExtended(imageURL, refs, lastFrameURL, keyframes)
 	if v := strings.TrimSpace(videoURL); v != "" {
 		values = append(values, v)
 	}
@@ -1112,25 +1164,34 @@ func decodeVideoInputFull(value string) (string, []string, string) {
 }
 
 func decodeVideoInputDetailed(value string) (string, []string, []string, string) {
+	imageURL, refs, audios, _, _, videoURL := decodeVideoInputExtended(value)
+	return imageURL, refs, audios, videoURL
+}
+
+func decodeVideoInputExtended(value string) (string, []string, []string, string, []provider.VideoKeyframe, string) {
 	var input struct {
-		Operation       string   `json:"operation"`
-		ImageURL        string   `json:"image_url"`
-		ReferenceURLs   []string `json:"reference_urls"`
-		ReferenceAudios []string `json:"reference_audios"`
-		ImageURLs       []string `json:"image_urls"`
-		VideoURL        string   `json:"video_url"`
+		Operation       string                   `json:"operation"`
+		ImageURL        string                   `json:"image_url"`
+		LastFrameURL    string                   `json:"last_frame_url"`
+		Keyframes       []provider.VideoKeyframe `json:"keyframes"`
+		ReferenceURLs   []string                 `json:"reference_urls"`
+		ReferenceAudios []string                 `json:"reference_audios"`
+		ImageURLs       []string                 `json:"image_urls"`
+		VideoURL        string                   `json:"video_url"`
 	}
 	_ = json.Unmarshal([]byte(value), &input)
 	videoURL := strings.TrimSpace(input.VideoURL)
+	lastFrameURL := strings.TrimSpace(input.LastFrameURL)
+	keyframes := normalizeVideoKeyframes(input.Keyframes)
 	audios := normalizeVideoReferenceAudios(input.ReferenceAudios)
-	if strings.TrimSpace(input.ImageURL) != "" || len(input.ReferenceURLs) > 0 || len(audios) > 0 || videoURL != "" || strings.TrimSpace(input.Operation) != "" {
+	if strings.TrimSpace(input.ImageURL) != "" || lastFrameURL != "" || len(keyframes) > 0 || len(input.ReferenceURLs) > 0 || len(audios) > 0 || videoURL != "" || strings.TrimSpace(input.Operation) != "" {
 		refs := make([]string, 0, len(input.ReferenceURLs))
 		for _, raw := range input.ReferenceURLs {
 			if v := strings.TrimSpace(raw); v != "" {
 				refs = append(refs, v)
 			}
 		}
-		return strings.TrimSpace(input.ImageURL), refs, audios, videoURL
+		return strings.TrimSpace(input.ImageURL), refs, audios, lastFrameURL, keyframes, videoURL
 	}
 	// Legacy jobs stored a flat image_urls list. Preserve historical mapping:
 	// one URL was treated as the first-frame image; multiple URLs were references.
@@ -1142,11 +1203,11 @@ func decodeVideoInputDetailed(value string) (string, []string, []string, string)
 	}
 	switch len(legacy) {
 	case 0:
-		return "", nil, nil, ""
+		return "", nil, nil, "", nil, ""
 	case 1:
-		return legacy[0], nil, nil, ""
+		return legacy[0], nil, nil, "", nil, ""
 	default:
-		return "", legacy, nil, ""
+		return "", legacy, nil, "", nil, ""
 	}
 }
 
@@ -1166,25 +1227,102 @@ func decodeVideoOperation(value string) provider.VideoOperation {
 }
 
 func (s *Service) resolveVideoJobInputs(ctx context.Context, operation provider.VideoOperation, inputJSON string) (string, []string, []string, string, error) {
-	_, _, referenceAudios, videoURL := decodeVideoInputDetailed(inputJSON)
-	resolvedImage, resolvedRefs, err := s.resolveVideoInputParts(ctx, inputJSON)
+	resolvedImage, resolvedRefs, referenceAudios, _, _, resolvedVideo, err := s.resolveVideoJobInputsExtended(ctx, operation, inputJSON)
+	return resolvedImage, resolvedRefs, referenceAudios, resolvedVideo, err
+}
+
+func (s *Service) resolveVideoJobInputsExtended(ctx context.Context, operation provider.VideoOperation, inputJSON string) (string, []string, []string, string, []provider.VideoKeyframe, string, error) {
+	imageURL, referenceURLs, referenceAudios, lastFrameURL, keyframes, videoURL := decodeVideoInputExtended(inputJSON)
+	allImages := videoInputReferencesExtended(imageURL, referenceURLs, lastFrameURL, keyframes)
+	resolvedImages, err := s.resolveVideoInputReferences(ctx, allImages, "image")
 	if err != nil {
-		return "", nil, nil, "", err
+		return "", nil, nil, "", nil, "", err
+	}
+	next := 0
+	take := func(original string) string {
+		original = strings.TrimSpace(original)
+		if original == "" {
+			return ""
+		}
+		if next >= len(resolvedImages) {
+			return original
+		}
+		value := resolvedImages[next]
+		next++
+		return value
+	}
+	resolvedImage := take(imageURL)
+	resolvedRefs := make([]string, 0, len(referenceURLs))
+	for _, raw := range referenceURLs {
+		if value := take(raw); value != "" {
+			resolvedRefs = append(resolvedRefs, value)
+		}
+	}
+	resolvedLastFrame := take(lastFrameURL)
+	var resolvedKeyframes []provider.VideoKeyframe
+	if len(keyframes) > 0 {
+		resolvedKeyframes = make([]provider.VideoKeyframe, 0, len(keyframes))
+		for _, kf := range keyframes {
+			if value := take(kf.ImageURL); value != "" {
+				resolvedKeyframes = append(resolvedKeyframes, provider.VideoKeyframe{
+					ImageURL:   value,
+					TimestampS: kf.TimestampS,
+				})
+			}
+		}
 	}
 	if strings.TrimSpace(videoURL) == "" {
-		return resolvedImage, resolvedRefs, referenceAudios, "", nil
+		return resolvedImage, resolvedRefs, referenceAudios, resolvedLastFrame, resolvedKeyframes, "", nil
 	}
 	if operation == provider.VideoOperationGenerate {
-		return "", nil, nil, "", ErrVideoInputUnavailable
+		return "", nil, nil, "", nil, "", ErrVideoInputUnavailable
 	}
 	resolvedVideos, err := s.resolveVideoInputReferences(ctx, []string{videoURL}, "video")
 	if err != nil {
-		return "", nil, nil, "", err
+		return "", nil, nil, "", nil, "", err
 	}
 	if len(resolvedVideos) == 0 {
-		return "", nil, nil, "", ErrVideoInputUnavailable
+		return "", nil, nil, "", nil, "", ErrVideoInputUnavailable
 	}
-	return resolvedImage, resolvedRefs, referenceAudios, resolvedVideos[0], nil
+	return resolvedImage, resolvedRefs, referenceAudios, resolvedLastFrame, resolvedKeyframes, resolvedVideos[0], nil
+}
+
+func validateVideoKeyframes(values []provider.VideoKeyframe) error {
+	for i, kf := range values {
+		if strings.TrimSpace(kf.ImageURL) == "" {
+			return fmt.Errorf("%w: keyframes[%d].image 不能为空", ErrVideoParameterInvalid, i)
+		}
+		if kf.TimestampS < 0 || math.IsNaN(kf.TimestampS) || math.IsInf(kf.TimestampS, 0) {
+			return fmt.Errorf("%w: keyframes[%d].timestamp_s 必须是非负有限数值", ErrVideoParameterInvalid, i)
+		}
+	}
+	return nil
+}
+
+func normalizeVideoKeyframes(values []provider.VideoKeyframe) []provider.VideoKeyframe {
+	if len(values) == 0 {
+		return nil
+	}
+	out := make([]provider.VideoKeyframe, 0, len(values))
+	for _, kf := range values {
+		if url := strings.TrimSpace(kf.ImageURL); url != "" {
+			out = append(out, provider.VideoKeyframe{ImageURL: url, TimestampS: kf.TimestampS})
+		}
+	}
+	return out
+}
+
+func videoInputReferencesExtended(imageURL string, referenceURLs []string, lastFrameURL string, keyframes []provider.VideoKeyframe) []string {
+	values := videoInputReferences(imageURL, referenceURLs)
+	if v := strings.TrimSpace(lastFrameURL); v != "" {
+		values = append(values, v)
+	}
+	for _, kf := range keyframes {
+		if v := strings.TrimSpace(kf.ImageURL); v != "" {
+			values = append(values, v)
+		}
+	}
+	return values
 }
 
 func validateVideoReferenceAudios(values []string) error {

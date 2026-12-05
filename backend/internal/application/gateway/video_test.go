@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -1025,5 +1026,296 @@ func TestVideoRetryDoesNotEscapeClientKeyAccountScope(t *testing.T) {
 	}
 	if stored.Status != media.StatusFailed {
 		t.Fatalf("expected the job to fail rather than complete via an out-of-scope account, got %#v", stored)
+	}
+}
+
+func TestEncodeDecodeVideoInputExtendedPreservesLastFrameAndKeyframes(t *testing.T) {
+	encoded, err := encodeVideoInputExtended(
+		provider.VideoOperationGenerate,
+		" https://example.com/start.png ",
+		[]string{"https://example.com/ref.png"},
+		[]string{"eve"},
+		" https://example.com/end.png ",
+		[]provider.VideoKeyframe{
+			{ImageURL: " https://example.com/k0.png ", TimestampS: 0},
+			{ImageURL: "https://example.com/k1.png", TimestampS: 2.5},
+		},
+		"",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imageURL, refs, audios, lastFrameURL, keyframes, videoURL := decodeVideoInputExtended(encoded)
+	if imageURL != "https://example.com/start.png" || lastFrameURL != "https://example.com/end.png" || videoURL != "" {
+		t.Fatalf("decoded frames = image=%q last=%q video=%q", imageURL, lastFrameURL, videoURL)
+	}
+	if len(refs) != 1 || refs[0] != "https://example.com/ref.png" || len(audios) != 1 || audios[0] != "eve" {
+		t.Fatalf("decoded refs=%#v audios=%#v", refs, audios)
+	}
+	if len(keyframes) != 2 || keyframes[0].ImageURL != "https://example.com/k0.png" || keyframes[0].TimestampS != 0 ||
+		keyframes[1].ImageURL != "https://example.com/k1.png" || keyframes[1].TimestampS != 2.5 {
+		t.Fatalf("decoded keyframes = %#v", keyframes)
+	}
+	all := decodeVideoInput(encoded)
+	wantAll := []string{
+		"https://example.com/start.png",
+		"https://example.com/ref.png",
+		"https://example.com/end.png",
+		"https://example.com/k0.png",
+		"https://example.com/k1.png",
+	}
+	if len(all) != len(wantAll) {
+		t.Fatalf("decodeVideoInput len=%d (%#v), want %d (%#v)", len(all), all, len(wantAll), wantAll)
+	}
+	for i := range wantAll {
+		if all[i] != wantAll[i] {
+			t.Fatalf("decodeVideoInput[%d] = %q, want %q", i, all[i], wantAll[i])
+		}
+	}
+
+	// last_frame-only and keyframes-only payloads must stay structured instead of falling back to legacy image_urls.
+	lastOnly, err := encodeVideoInputExtended(provider.VideoOperationGenerate, "", nil, nil, "https://example.com/only-end.png", nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, r, _, lf, kfs, _ := decodeVideoInputExtended(lastOnly)
+	if img != "" || len(r) != 0 || lf != "https://example.com/only-end.png" || len(kfs) != 0 {
+		t.Fatalf("last_frame-only decode = img=%q refs=%#v lf=%q kfs=%#v", img, r, lf, kfs)
+	}
+
+	kfOnly, err := encodeVideoInputExtended(provider.VideoOperationGenerate, "", nil, nil, "", []provider.VideoKeyframe{{ImageURL: "https://example.com/only-kf.png", TimestampS: 1.25}}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, r, _, lf, kfs, _ = decodeVideoInputExtended(kfOnly)
+	if img != "" || len(r) != 0 || lf != "" || len(kfs) != 1 || kfs[0].ImageURL != "https://example.com/only-kf.png" || kfs[0].TimestampS != 1.25 {
+		t.Fatalf("keyframes-only decode = img=%q refs=%#v lf=%q kfs=%#v", img, r, lf, kfs)
+	}
+}
+
+func TestResolveVideoJobInputsExtendedMaterializesLastFrameAndKeyframes(t *testing.T) {
+	raw := []byte("png-frame-bytes")
+	inputID := "input_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+	store := &videoAssetStoreStub{inputID: inputID, inputData: raw}
+	service := &Service{mediaAssets: store}
+	localRef := VideoInputFileReference(inputID)
+
+	encoded, err := encodeVideoInputExtended(
+		provider.VideoOperationGenerate,
+		"https://example.com/start.png",
+		nil,
+		nil,
+		localRef,
+		[]provider.VideoKeyframe{
+			{ImageURL: "https://example.com/mid.png", TimestampS: 1.5},
+			{ImageURL: localRef, TimestampS: 4.0},
+		},
+		"",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	img, refs, audios, lastFrame, keyframes, videoURL, err := service.resolveVideoJobInputsExtended(context.Background(), provider.VideoOperationGenerate, encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDataURI := "data:image/png;base64," + base64.StdEncoding.EncodeToString(raw)
+	if img != "https://example.com/start.png" || len(refs) != 0 || len(audios) != 0 || videoURL != "" {
+		t.Fatalf("unexpected resolved base fields: img=%q refs=%#v audios=%#v video=%q", img, refs, audios, videoURL)
+	}
+	if lastFrame != wantDataURI {
+		t.Fatalf("resolved last_frame = %q, want %q", lastFrame, wantDataURI)
+	}
+	if len(keyframes) != 2 ||
+		keyframes[0].ImageURL != "https://example.com/mid.png" || keyframes[0].TimestampS != 1.5 ||
+		keyframes[1].ImageURL != wantDataURI || keyframes[1].TimestampS != 4.0 {
+		t.Fatalf("resolved keyframes = %#v", keyframes)
+	}
+}
+
+func TestValidateVideoKeyframesAndRoutesForVideoFrameControls(t *testing.T) {
+	if err := validateVideoKeyframes([]provider.VideoKeyframe{{ImageURL: "https://example.com/k.png", TimestampS: 0}}); err != nil {
+		t.Fatalf("valid zero timestamp rejected: %v", err)
+	}
+	for _, bad := range []provider.VideoKeyframe{
+		{ImageURL: "", TimestampS: 1},
+		{ImageURL: "   ", TimestampS: 1},
+		{ImageURL: "https://example.com/k.png", TimestampS: -0.1},
+		{ImageURL: "https://example.com/k.png", TimestampS: math.NaN()},
+		{ImageURL: "https://example.com/k.png", TimestampS: math.Inf(1)},
+		{ImageURL: "https://example.com/k.png", TimestampS: math.Inf(-1)},
+	} {
+		if err := validateVideoKeyframes([]provider.VideoKeyframe{bad}); !errors.Is(err, ErrVideoParameterInvalid) {
+			t.Fatalf("validateVideoKeyframes(%#v) = %v, want ErrVideoParameterInvalid", bad, err)
+		}
+	}
+
+	routes := []model.Route{
+		{ID: 1, PublicID: "shared-video", Provider: account.ProviderConsole, UpstreamModel: "grok-imagine-video-1.5"},
+		{ID: 2, PublicID: "shared-video", Provider: account.ProviderBuild, UpstreamModel: "grok-imagine-video-1.5"},
+		{ID: 3, PublicID: "shared-video", Provider: account.ProviderWeb, UpstreamModel: "grok-imagine-video"},
+	}
+	filtered, err := routesForVideoFrameControls(routes, provider.VideoOperationGenerate, true, false)
+	if err != nil {
+		t.Fatalf("routesForVideoFrameControls mixed error: %v", err)
+	}
+	if len(filtered) != 1 || filtered[0].Provider != account.ProviderBuild {
+		t.Fatalf("filtered routes = %#v, want Build only", filtered)
+	}
+	if _, err := routesForVideoFrameControls(routes[:1], provider.VideoOperationGenerate, false, true); !errors.Is(err, ErrVideoOperationUnsupported) {
+		t.Fatalf("Console-only keyframes error = %v, want ErrVideoOperationUnsupported", err)
+	}
+	unchanged, err := routesForVideoFrameControls(routes, provider.VideoOperationGenerate, false, false)
+	if err != nil || len(unchanged) != len(routes) {
+		t.Fatalf("unchanged routes = %#v, err = %v", unchanged, err)
+	}
+}
+
+type buildVideoCaptureAdapter struct {
+	mu       sync.Mutex
+	requests []provider.VideoRequest
+}
+
+func (a *buildVideoCaptureAdapter) Provider() account.Provider { return account.ProviderBuild }
+
+func (a *buildVideoCaptureAdapter) Definition() provider.Definition {
+	return provider.Definition{
+		Provider:          account.ProviderBuild,
+		ModelNamespace:    account.ProviderBuild.ModelNamespace(),
+		ModelCatalog:      provider.ModelCatalogRemote,
+		ModelCapabilities: []model.Capability{model.CapabilityVideo},
+		Quota:             provider.QuotaBilling,
+		Credential:        provider.CredentialSurface{AuthType: account.AuthTypeOAuth},
+		Media:             provider.MediaSurface{VideoGeneration: true},
+	}
+}
+
+func (a *buildVideoCaptureAdapter) GenerateVideo(_ context.Context, request provider.VideoRequest) (provider.VideoResult, error) {
+	a.mu.Lock()
+	a.requests = append(a.requests, request)
+	a.mu.Unlock()
+	return provider.VideoResult{AssetID: "vid_build_frames", ContentType: "video/mp4"}, nil
+}
+
+func (a *buildVideoCaptureAdapter) Requests() []provider.VideoRequest {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]provider.VideoRequest(nil), a.requests...)
+}
+
+func TestCreateAndRunVideoJobForwardsLastFrameAndKeyframesToProvider(t *testing.T) {
+	ctx := context.Background()
+	database, err := relational.OpenSQLite(ctx, filepath.Join(t.TempDir(), "video-frames.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.InitializeSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	cipher := testCipher(t)
+	accountRepo := relational.NewAccountRepository(database)
+	modelRepo := relational.NewModelRepository(database)
+	auditRepo := relational.NewAuditRepository(database)
+	mediaRepo := relational.NewMediaJobRepository(database)
+	keyRepo := relational.NewClientKeyRepository(database)
+	key, err := keyRepo.Create(ctx, clientkey.Key{
+		Name: "video-frames", Prefix: "video-frames", SecretHash: strings.Repeat("d", 64),
+		EncryptedSecret: "encrypted", Enabled: true, RPMLimit: 60, MaxConcurrent: 4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encryptedToken, err := cipher.Encrypt("build-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cred, _, err := accountRepo.UpsertByIdentity(ctx, account.Credential{
+		Provider: account.ProviderBuild, AuthType: account.AuthTypeOAuth,
+		Name: "build-video", SourceKey: "build-video", EncryptedAccessToken: encryptedToken,
+		ExpiresAt: time.Now().Add(time.Hour), Enabled: true, AuthStatus: account.AuthStatusActive,
+		Priority: 100, MaxConcurrent: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := modelRepo.UpsertDiscovered(ctx, account.ProviderBuild, []string{"grok-imagine-video-1.5"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := modelRepo.ReplaceAccountCapabilities(ctx, cred.ID, []string{"grok-imagine-video-1.5"}, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	route, err := modelRepo.GetByProviderUpstream(ctx, account.ProviderBuild, "grok-imagine-video-1.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	inputID := "input_CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+	rawFrame := []byte("frame-png")
+	assetStore := &videoAssetStoreStub{inputID: inputID, inputData: rawFrame}
+	adapter := &buildVideoCaptureAdapter{}
+	registry := provider.NewRegistry(adapter)
+	sticky := memory.NewStickyStore()
+	accountService := accountapp.NewService(accountRepo, auditRepo, memory.NewDeviceSessionStore(), sticky, registry, cipher, nil)
+	selector := NewSelector(accountRepo, memory.NewConcurrencyLimiter(), sticky, registry, time.Hour, time.Second, time.Minute)
+	service := NewService(modelRepo, auditRepo, accountService, clientkeyapp.NewService(keyRepo, nil, nil, 60, 4, nil), registry, selector, nil, 1)
+	service.ConfigureMedia(mediaRepo, 1)
+	service.ConfigureMediaAssets(assetStore)
+
+	// Exceeding total image ceiling (image + last_frame + 7 keyframes = 9 > 8) fails before enqueueing.
+	tooManyKeyframes := make([]provider.VideoKeyframe, 7)
+	for i := range tooManyKeyframes {
+		tooManyKeyframes[i] = provider.VideoKeyframe{ImageURL: fmt.Sprintf("https://example.com/%d.png", i), TimestampS: float64(i)}
+	}
+	if _, err := service.CreateVideo(ctx, VideoInput{
+		RequestID: "req-too-many", ClientKey: key, PublicModel: "grok-imagine-video-1.5",
+		Prompt: "too many", Duration: 8, AspectRatio: "16:9", Resolution: "720p",
+		ImageURL: "https://example.com/start.png", LastFrameURL: "https://example.com/end.png", Keyframes: tooManyKeyframes,
+	}); !errors.Is(err, ErrVideoParameterInvalid) {
+		t.Fatalf("too many images err = %v, want ErrVideoParameterInvalid", err)
+	}
+
+	// Create valid job with image + last_frame + 2 keyframes (1 remote URL + 1 local file_id).
+	job, err := service.CreateVideo(ctx, VideoInput{
+		RequestID: "req-frames-ok", ClientKey: key, PublicModel: "grok-imagine-video-1.5",
+		Prompt: "cinematic morph", Duration: 8, AspectRatio: "16:9", Resolution: "720p",
+		ImageURL:     "https://example.com/start.png",
+		LastFrameURL: "https://example.com/end.png",
+		Keyframes: []provider.VideoKeyframe{
+			{ImageURL: "https://example.com/mid.png", TimestampS: 2.0},
+			{ImageURL: VideoInputFileReference(inputID), TimestampS: 5.5},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateVideo: %v", err)
+	}
+	if job.InputImageCount != 4 {
+		t.Fatalf("job.InputImageCount = %d, want 4", job.InputImageCount)
+	}
+
+	service.runVideoJob(ctx, job, route)
+
+	requests := adapter.Requests()
+	if len(requests) != 1 {
+		t.Fatalf("GenerateVideo calls = %d, want 1", len(requests))
+	}
+	got := requests[0]
+	wantDataURI := "data:image/png;base64," + base64.StdEncoding.EncodeToString(rawFrame)
+	if got.ImageURL != "https://example.com/start.png" || got.LastFrameURL != "https://example.com/end.png" {
+		t.Fatalf("forwarded frames = image=%q last_frame=%q", got.ImageURL, got.LastFrameURL)
+	}
+	if len(got.Keyframes) != 2 ||
+		got.Keyframes[0].ImageURL != "https://example.com/mid.png" || got.Keyframes[0].TimestampS != 2.0 ||
+		got.Keyframes[1].ImageURL != wantDataURI || got.Keyframes[1].TimestampS != 5.5 {
+		t.Fatalf("forwarded keyframes = %#v", got.Keyframes)
+	}
+	stored, err := mediaRepo.GetMediaJob(ctx, job.ID, key.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status != media.StatusCompleted || stored.ResultAssetID != "vid_build_frames" {
+		t.Fatalf("stored job = %#v", stored)
 	}
 }

@@ -2,6 +2,7 @@ package egress
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"net/http"
@@ -19,22 +20,35 @@ import (
 // the official CLI-facing transport. Browser TLS impersonation is reserved for
 // Grok Web, where the browser fingerprint and User-Agent belong together.
 func newBuildClient(proxyURL string, responseHeaderTimeout time.Duration) (*http.Client, error) {
-	return newBuildClientWithOptions(proxyURL, responseHeaderTimeout, false)
+	return newBuildClientWithOptions(proxyURL, responseHeaderTimeout, false, false)
 }
 
 // newBuildEnvironmentClient preserves the process-wide Build direct
 // transport's HTTP_PROXY/HTTPS_PROXY behavior while giving the caller an
 // independent connection pool.
 func newBuildEnvironmentClient(responseHeaderTimeout time.Duration) (*http.Client, error) {
-	return newBuildClientWithOptions("", responseHeaderTimeout, true)
+	return newBuildClientWithOptions("", responseHeaderTimeout, true, false)
 }
 
-func newBuildClientWithOptions(proxyURL string, responseHeaderTimeout time.Duration, environmentProxy bool) (*http.Client, error) {
+// newBuildHTTP1Client builds a pool-less HTTP/1.1-only Build HTTP client used
+// to escape potentially poisoned HTTP/2 connection pools on retry while
+// preserving proxy, dialer, redirect, and timeout settings.
+func newBuildHTTP1Client(proxyURL string, responseHeaderTimeout time.Duration) (*http.Client, error) {
+	return newBuildClientWithOptions(proxyURL, responseHeaderTimeout, false, true)
+}
+
+// newBuildEnvironmentHTTP1Client builds a pool-less HTTP/1.1-only Build HTTP
+// client preserving HTTP_PROXY/HTTPS_PROXY environment lookup.
+func newBuildEnvironmentHTTP1Client(responseHeaderTimeout time.Duration) (*http.Client, error) {
+	return newBuildClientWithOptions("", responseHeaderTimeout, true, true)
+}
+
+func newBuildClientWithOptions(proxyURL string, responseHeaderTimeout time.Duration, environmentProxy, forceHTTP1 bool) (*http.Client, error) {
 	direct := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	transport := &http.Transport{
 		Proxy:                 nil,
 		DialContext:           direct.DialContext,
-		ForceAttemptHTTP2:     true,
+		ForceAttemptHTTP2:     !forceHTTP1,
 		MaxIdleConns:          256,
 		MaxIdleConnsPerHost:   128,
 		MaxConnsPerHost:       256,
@@ -42,6 +56,13 @@ func newBuildClientWithOptions(proxyURL string, responseHeaderTimeout time.Durat
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: responseHeaderTimeout,
 		ExpectContinueTimeout: time.Second,
+	}
+	if forceHTTP1 {
+		transport.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
+		transport.DisableKeepAlives = true
+		transport.MaxIdleConns = 0
+		transport.MaxIdleConnsPerHost = 0
+		transport.IdleConnTimeout = 0
 	}
 	if environmentProxy {
 		transport.Proxy = http.ProxyFromEnvironment
@@ -70,8 +91,10 @@ func newBuildClientWithOptions(proxyURL string, responseHeaderTimeout time.Durat
 			return nil, fmt.Errorf("Grok Build 不支持代理协议 %q", parsed.Scheme)
 		}
 	}
-	if _, err := buildtransport.ConfigureHTTP2Health(transport); err != nil {
-		return nil, fmt.Errorf("配置 Grok Build HTTP/2 健康探测: %w", err)
+	if !forceHTTP1 {
+		if _, err := buildtransport.ConfigureHTTP2Health(transport); err != nil {
+			return nil, fmt.Errorf("配置 Grok Build HTTP/2 健康探测: %w", err)
+		}
 	}
 	return &http.Client{
 		Transport: transport,

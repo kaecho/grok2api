@@ -73,6 +73,8 @@ type Lease struct {
 	sticky           bool
 	proxyPool        bool
 	freshTunnel      bool
+	forceHTTP1       bool
+	buildEnvProxy    bool
 	clearanceKey     string
 	clearanceManager *Manager
 	release          func()
@@ -111,6 +113,17 @@ func (l *Lease) DoDeferredForbidden(request *http.Request) (*http.Response, erro
 func (l *Lease) doRequest(request *http.Request, invalidateForbidden bool) (*http.Response, error) {
 	if l == nil || l.client == nil {
 		return nil, errors.New("出口客户端未初始化")
+	}
+	if l.Scope == domain.ScopeBuild && !l.forceHTTP1 && request != nil && ForceHTTP1FromContext(request.Context()) {
+		http1Client, err := l.clearanceManager.buildForceHTTP1Client(l.ProxyURL, l.buildEnvProxy)
+		if err != nil {
+			return nil, err
+		}
+		defer http1Client.CloseIdleConnections()
+		override := *l
+		override.client = http1Client
+		override.forceHTTP1 = true
+		return override.doRequest(request, invalidateForbidden)
 	}
 	// Rotating proxy endpoints choose an exit when a new CONNECT tunnel is
 	// established. Reusing a Build keep-alive/HTTP2 connection would pin many
@@ -181,6 +194,8 @@ type Manager struct {
 	clearanceLock          repository.DistributedLock
 	newBuildClient         func(string, time.Duration) (requestClient, error)
 	newBuildEnvClient      func(time.Duration) (requestClient, error)
+	newBuildHTTP1Client    func(string, time.Duration) (requestClient, error)
+	newBuildEnvHTTP1Client func(time.Duration) (requestClient, error)
 	newBrowserClient       func(string, string) (*browserClient, error)
 }
 
@@ -241,9 +256,11 @@ func NewManager(repository repository.EgressRepository, cipher *security.Cipher)
 		nodes:   make(map[domain.Scope]cachedNodeSnapshot), healthyNodes: make(map[uint64]time.Time),
 		nodeVersions: make(map[domain.Scope]uint64), clientVersions: make(map[uint64]uint64), clearances: make(map[string]clearanceState),
 		failureProbes:  make(map[uint64]failureProbeState),
-		newBuildClient: newBuildRequestClient, newBuildEnvClient: newBuildEnvironmentRequestClient, newBrowserClient: newBrowserClient,
-		solver:          flaresolverrSolver{},
-		clearanceConfig: ClearanceConfig{Mode: "manual", TargetURL: "https://grok.com", Timeout: time.Minute, RefreshInterval: 10 * time.Minute},
+		newBuildClient: newBuildRequestClient, newBuildEnvClient: newBuildEnvironmentRequestClient,
+		newBuildHTTP1Client: newBuildHTTP1RequestClient, newBuildEnvHTTP1Client: newBuildEnvironmentHTTP1RequestClient,
+		newBrowserClient: newBrowserClient,
+		solver:           flaresolverrSolver{},
+		clearanceConfig:  ClearanceConfig{Mode: "manual", TargetURL: "https://grok.com", Timeout: time.Minute, RefreshInterval: 10 * time.Minute},
 	}
 	manager.buildHeaderTimeout.Store(int64(settingsdomain.DefaultBuildResponseHeaderTimeout))
 	manager.buildStreamIdleTimeout.Store(int64(settingsdomain.DefaultBuildStreamIdleTimeout))
@@ -1202,16 +1219,32 @@ func (m *Manager) leaseForNodeWithOptions(ctx context.Context, scope domain.Scop
 	if scope != domain.ScopeConsoleAsset {
 		accountIdentity = isolationAccountIdentity(ctx, scope, affinity)
 	}
-	client, err := m.clientForWithOptions(selected.ID, scope, proxyURL, userAgent, cookies, sticky, accountIdentity, options)
-	if err != nil {
-		return nil, false, err
+	forceHTTP1 := scope == domain.ScopeBuild && ForceHTTP1FromContext(ctx)
+	var client cachedClient
+	if forceHTTP1 {
+		if options.requireAccountIsolation && !m.accountIsolated.Load() {
+			return nil, false, errAccountConnectionIsolationDisabled
+		}
+		http1Client, clientErr := m.buildForceHTTP1Client(proxyURL, options.buildEnvironmentProxy)
+		if clientErr != nil {
+			return nil, false, clientErr
+		}
+		client = cachedClient{client: http1Client}
+	} else {
+		client, err = m.clientForWithOptions(selected.ID, scope, proxyURL, userAgent, cookies, sticky, accountIdentity, options)
+		if err != nil {
+			return nil, false, err
+		}
 	}
 	m.incrementInflight(selected.ID)
 	recordSelection(ctx, Selection{NodeID: selected.ID, NodeName: selected.Name, Scope: scope, Proxied: proxyURL != ""})
 	var once sync.Once
-	return &Lease{NodeID: selected.ID, NodeName: selected.Name, Scope: scope, ProxyURL: proxyURL, UserAgent: userAgent, CFCookies: cookies, client: client.client, browser: client.browser, sticky: sticky, proxyPool: proxyPool, freshTunnel: freshTunnel, clearanceKey: clearanceKey, clearanceManager: m, release: func() {
+	return &Lease{NodeID: selected.ID, NodeName: selected.Name, Scope: scope, ProxyURL: proxyURL, UserAgent: userAgent, CFCookies: cookies, client: client.client, browser: client.browser, sticky: sticky, proxyPool: proxyPool, freshTunnel: freshTunnel, forceHTTP1: forceHTTP1, buildEnvProxy: options.buildEnvironmentProxy, clearanceKey: clearanceKey, clearanceManager: m, release: func() {
 		once.Do(func() {
 			m.decrementInflight(selected.ID)
+			if forceHTTP1 && client.client != nil {
+				client.client.CloseIdleConnections()
+			}
 		})
 	}}, true, nil
 }
@@ -1640,6 +1673,45 @@ func newBuildRequestClient(proxyURL string, responseHeaderTimeout time.Duration)
 
 func newBuildEnvironmentRequestClient(responseHeaderTimeout time.Duration) (requestClient, error) {
 	return newBuildEnvironmentClient(responseHeaderTimeout)
+}
+
+func newBuildHTTP1RequestClient(proxyURL string, responseHeaderTimeout time.Duration) (requestClient, error) {
+	return newBuildHTTP1Client(proxyURL, responseHeaderTimeout)
+}
+
+func newBuildEnvironmentHTTP1RequestClient(responseHeaderTimeout time.Duration) (requestClient, error) {
+	return newBuildEnvironmentHTTP1Client(responseHeaderTimeout)
+}
+
+func (m *Manager) buildResponseHeaderTimeout() time.Duration {
+	if m != nil {
+		if timeout := time.Duration(m.buildHeaderTimeout.Load()); timeout > 0 {
+			return timeout
+		}
+	}
+	return settingsdomain.DefaultBuildResponseHeaderTimeout
+}
+
+func (m *Manager) buildForceHTTP1Client(proxyURL string, environmentProxy bool) (requestClient, error) {
+	timeout := m.buildResponseHeaderTimeout()
+	if environmentProxy {
+		var factory func(time.Duration) (requestClient, error)
+		if m != nil {
+			factory = m.newBuildEnvHTTP1Client
+		}
+		if factory == nil {
+			factory = newBuildEnvironmentHTTP1RequestClient
+		}
+		return factory(timeout)
+	}
+	var factory func(string, time.Duration) (requestClient, error)
+	if m != nil {
+		factory = m.newBuildHTTP1Client
+	}
+	if factory == nil {
+		factory = newBuildHTTP1RequestClient
+	}
+	return factory(proxyURL, timeout)
 }
 
 func (m *Manager) cleanupClientCacheLocked(now time.Time) []requestClient {

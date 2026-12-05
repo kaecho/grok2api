@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/google/uuid"
 
 	"github.com/chenyme/grok2api/backend/internal/domain/account"
 	mediadomain "github.com/chenyme/grok2api/backend/internal/domain/media"
@@ -164,10 +167,11 @@ func (a *Adapter) GenerateVideo(ctx context.Context, request provider.VideoReque
 		return provider.VideoResult{}, provider.WrapVideoStage(provider.VideoStagePrepare, 0, err)
 	}
 	credential := request.Credential
+	sessionID := videoJobSessionID(request.JobID)
 	routeMode := normalizedBuildRouteMode(credential)
 	xaiEligible := account.IsBuildSuper(credential, request.Billing)
 	if routeMode == account.BuildRouteXAI || (routeMode == account.BuildRouteAuto && xaiEligible && a.CredentialMetadata(credential).BuildBotFlagged) {
-		return a.generateVideoOnXAI(ctx, request, credential, accessToken, false)
+		return a.generateVideoOnXAI(ctx, request, credential, accessToken, sessionID, false)
 	}
 	// 非 bot-flagged 账号先走 Build 主地址，不读取历史回退标记。
 	primaryBase := a.primaryBaseURL()
@@ -179,7 +183,7 @@ func (a *Adapter) GenerateVideo(ctx context.Context, request provider.VideoReque
 	if err != nil {
 		return provider.VideoResult{}, provider.WrapVideoStage(provider.VideoStagePrepare, 0, err)
 	}
-	createResp, createErr := a.doVideoJSON(ctx, credential, accessToken, http.MethodPost, primaryBase, "/videos/generations", body, buildVideoRequestProfile, true)
+	createResp, createErr := a.doVideoJSON(ctx, credential, accessToken, http.MethodPost, primaryBase, "/videos/generations", body, buildVideoRequestProfile, sessionID, true)
 	if createErr == nil {
 		jobID, parseErr := parseVideoCreateResponse(createResp)
 		if parseErr != nil {
@@ -198,10 +202,10 @@ func (a *Adapter) GenerateVideo(ctx context.Context, request provider.VideoReque
 		return provider.VideoResult{}, provider.WrapVideoStage(provider.VideoCreateFailureStage(createErr), 0, createErr)
 	}
 	// 已确认 Super 的主地址 403：签发 upload_url 后探测 XAI；创建成功才标记降级。
-	return a.generateVideoOnXAI(ctx, request, credential, accessToken, true)
+	return a.generateVideoOnXAI(ctx, request, credential, accessToken, sessionID, true)
 }
 
-func (a *Adapter) generateVideoOnXAI(ctx context.Context, request provider.VideoRequest, credential account.Credential, accessToken string, recordFallback bool) (provider.VideoResult, error) {
+func (a *Adapter) generateVideoOnXAI(ctx context.Context, request provider.VideoRequest, credential account.Credential, accessToken, sessionID string, recordFallback bool) (provider.VideoResult, error) {
 	issuer := a.uploadIssuerRef()
 	if issuer == nil {
 		return provider.VideoResult{}, provider.WrapVideoStage(provider.VideoStagePrepare, 0, fmt.Errorf("XAI 视频需要媒体上传接收服务"))
@@ -224,7 +228,7 @@ func (a *Adapter) generateVideoOnXAI(ctx context.Context, request provider.Video
 		return provider.VideoResult{}, provider.WrapVideoStage(provider.VideoStagePrepare, 0, err)
 	}
 	base := a.fallbackBaseURL()
-	createResp, err := a.doVideoJSON(ctx, credential, accessToken, http.MethodPost, base, "/videos/generations", body, xaiVideoRequestProfile, true)
+	createResp, err := a.doVideoJSON(ctx, credential, accessToken, http.MethodPost, base, "/videos/generations", body, xaiVideoRequestProfile, sessionID, true)
 	if err != nil {
 		return provider.VideoResult{}, provider.WrapVideoStage(provider.VideoCreateFailureStage(err), 0, err)
 	}
@@ -260,7 +264,7 @@ func (a *Adapter) DownloadVideo(ctx context.Context, credential account.Credenti
 	if err != nil {
 		return nil, "", 0, err
 	}
-	if err := normalizeGzipResponse(response); err != nil {
+	if err := decodeCompressedResponse(response); err != nil {
 		return nil, "", 0, err
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
@@ -296,6 +300,26 @@ func videoCreatePayload(request provider.VideoRequest, uploadURL string, profile
 	}
 	if imageURL := strings.TrimSpace(request.ImageURL); imageURL != "" {
 		payload["image"] = map[string]any{profile.imageURLField: imageURL}
+	}
+	if lastFrameURL := strings.TrimSpace(request.LastFrameURL); lastFrameURL != "" {
+		payload["last_frame"] = map[string]any{profile.imageURLField: lastFrameURL}
+	}
+	if len(request.Keyframes) > 0 {
+		keyframes := make([]map[string]any, 0, len(request.Keyframes))
+		for _, kf := range request.Keyframes {
+			kfURL := strings.TrimSpace(kf.ImageURL)
+			if kfURL == "" {
+				return nil, fmt.Errorf("keyframes.image URL 不能为空")
+			}
+			if kf.TimestampS < 0 || math.IsNaN(kf.TimestampS) || math.IsInf(kf.TimestampS, 0) {
+				return nil, fmt.Errorf("keyframes.timestamp_s 必须是非负有限数值")
+			}
+			keyframes = append(keyframes, map[string]any{
+				"image":       map[string]any{profile.imageURLField: kfURL},
+				"timestamp_s": kf.TimestampS,
+			})
+		}
+		payload["keyframes"] = keyframes
 	}
 	if strings.TrimSpace(request.ImageURL) != "" && (len(request.ReferenceURLs) > 0 || len(request.ReferenceAudios) > 0) {
 		return nil, fmt.Errorf("image 不能与 reference_images/reference_audios 同时使用")
@@ -335,12 +359,12 @@ func videoCreatePayload(request provider.VideoRequest, uploadURL string, profile
 			return nil, fmt.Errorf("参考图视频 resolution 最高 720p")
 		}
 	}
-	if _, hasPrompt := payload["prompt"]; !hasPrompt {
-		if _, hasImage := payload["image"]; !hasImage {
-			if !hasReferenceMode {
-				return nil, fmt.Errorf("文本生视频必须提供 prompt；图片生视频可以省略 prompt")
-			}
-		}
+	_, hasPrompt := payload["prompt"]
+	_, hasImage := payload["image"]
+	_, hasLastFrame := payload["last_frame"]
+	_, hasKeyframes := payload["keyframes"]
+	if !hasPrompt && !hasImage && !hasLastFrame && !hasKeyframes && !hasReferenceMode {
+		return nil, fmt.Errorf("文本生视频必须提供 prompt；图片生视频可以省略 prompt")
 	}
 	if uploadURL = strings.TrimSpace(uploadURL); uploadURL != "" {
 		payload["output"] = map[string]any{"upload_url": uploadURL}
@@ -352,7 +376,7 @@ func (a *Adapter) pollVideoJob(ctx context.Context, credential account.Credentia
 	ticker := time.NewTicker(buildVideoPollEvery)
 	defer ticker.Stop()
 	for {
-		statusBody, err := a.doVideoJSON(ctx, credential, accessToken, http.MethodGet, base, "/videos/"+url.PathEscape(jobID), nil, profile, false)
+		statusBody, err := a.doVideoJSON(ctx, credential, accessToken, http.MethodGet, base, "/videos/"+url.PathEscape(jobID), nil, profile, "", false)
 		if err != nil {
 			return provider.VideoResult{}, provider.WrapVideoStage(provider.VideoStagePoll, 0, err)
 		}
@@ -389,7 +413,20 @@ func (a *Adapter) pollVideoJob(ctx context.Context, credential account.Credentia
 	}
 }
 
-func (a *Adapter) doVideoJSON(ctx context.Context, credential account.Credential, accessToken, method, base, path string, body []byte, profile videoRequestProfile, withTrace bool) ([]byte, error) {
+const grokVideoSessionIDNamespace = "xai:grok-build:video-session:"
+
+func videoJobSessionID(jobID string) string {
+	key := strings.TrimSpace(jobID)
+	if key == "" {
+		return uuid.NewString()
+	}
+	if parsed, err := uuid.Parse(key); err == nil {
+		return parsed.String()
+	}
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(grokVideoSessionIDNamespace+key)).String()
+}
+
+func (a *Adapter) doVideoJSON(ctx context.Context, credential account.Credential, accessToken, method, base, path string, body []byte, profile videoRequestProfile, sessionID string, withTrace bool) ([]byte, error) {
 	var bodyReader io.Reader
 	if len(body) > 0 {
 		bodyReader = bytes.NewReader(body)
@@ -401,6 +438,9 @@ func (a *Adapter) doVideoJSON(ctx context.Context, credential account.Credential
 	}
 	if err := a.applyHeaders(req, credential, accessToken, profile.model, "", withTrace); err != nil {
 		return nil, err
+	}
+	if withTrace && strings.TrimSpace(sessionID) != "" {
+		req.Header.Set("x-grok-session-id", strings.TrimSpace(sessionID))
 	}
 	if profile.userAgentProduct != "" {
 		version := strings.TrimSpace(a.config().ClientVersion)
@@ -416,7 +456,7 @@ func (a *Adapter) doVideoJSON(ctx context.Context, credential account.Credential
 	if err != nil {
 		return nil, err
 	}
-	if err := normalizeGzipResponse(resp); err != nil {
+	if err := decodeCompressedResponse(resp); err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -599,6 +639,14 @@ func buildVideoImageCount(request provider.VideoRequest) int {
 	count := 0
 	if strings.TrimSpace(request.ImageURL) != "" {
 		count++
+	}
+	if strings.TrimSpace(request.LastFrameURL) != "" {
+		count++
+	}
+	for _, kf := range request.Keyframes {
+		if strings.TrimSpace(kf.ImageURL) != "" {
+			count++
+		}
 	}
 	for _, raw := range request.ReferenceURLs {
 		if strings.TrimSpace(raw) != "" {

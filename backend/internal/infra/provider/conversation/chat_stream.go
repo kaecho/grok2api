@@ -103,14 +103,7 @@ func (c *streamConverter) doneChat(status string) error {
 			}
 		}
 	}
-	finishReason := "stop"
-	if len(c.tools) > 0 {
-		finishReason = "tool_calls"
-	} else if c.refused {
-		finishReason = "content_filter"
-	} else if status == "incomplete" {
-		finishReason = "length"
-	}
+	finishReason := chatFinishReason(len(c.tools) > 0, c.stopSequence != "", c.refused, status, c.incompleteReason)
 	if err := c.writeData(map[string]any{
 		"id": strings.Replace(c.id, "resp_", "chatcmpl_", 1), "object": "chat.completion.chunk", "created": c.created, "model": c.model,
 		"choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": finishReason}}, "usage": chatUsage(c.usage),

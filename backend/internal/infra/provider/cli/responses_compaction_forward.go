@@ -64,6 +64,7 @@ func (a *Adapter) forwardGatewayCompactionWithPolicy(
 	}
 	upstreamRequest := request
 	upstreamRequest.Streaming = true
+	upstreamRequest.RequestIDPrefix = "xai-compact-"
 	primaryBase := a.primaryBaseURL()
 	base := a.inferenceBaseForOperation(request.Credential, request.Billing, request.Method, request.Path)
 	var lastErr error
@@ -82,6 +83,13 @@ func (a *Adapter) forwardGatewayCompactionWithPolicy(
 			}
 			return nil, call.err
 		}
+		if err := decodeCompressedResponse(call.response); err != nil {
+			lastErr = err
+			if attempt < maxAttempts && waitGatewayCompactionRetry(ctx, retryDelay) {
+				continue
+			}
+			return nil, err
+		}
 		resp, reqURL := call.response, call.upstreamURL
 
 		var recoveredPrimaryFailure *provider.DiagnosticResponse
@@ -99,12 +107,16 @@ func (a *Adapter) forwardGatewayCompactionWithPolicy(
 				if fallbackBase != "" && !strings.EqualFold(fallbackBase, base) {
 					fallbackCtx := infraegress.WithPhysicalCallStage(attemptCtx, "plane_fallback")
 					fallbackCall := a.doResponseRequest(fallbackCtx, upstreamRequest, accessToken, body, fallbackBase)
-					if fallbackCall.err == nil && isHTTPSuccess(fallbackCall.response.StatusCode) {
+					fallbackErr := fallbackCall.err
+					if fallbackErr == nil {
+						fallbackErr = decodeCompressedResponse(fallbackCall.response)
+					}
+					if fallbackErr == nil && isHTTPSuccess(fallbackCall.response.StatusCode) {
 						recoveredPrimaryFailure = bufferedFailureDiagnostic(primaryResp, primaryBody, primaryTruncated)
 						a.activateBuildAPIFallback(ctx, &request.Credential)
 						resp, reqURL, base = fallbackCall.response, fallbackCall.upstreamURL, fallbackBase
 					} else {
-						if fallbackCall.err == nil && fallbackCall.response != nil {
+						if fallbackErr == nil && fallbackCall.response != nil {
 							_ = fallbackCall.response.Body.Close()
 						}
 						resp = primaryResp
@@ -115,15 +127,9 @@ func (a *Adapter) forwardGatewayCompactionWithPolicy(
 			}
 		}
 
-		if err := normalizeGzipResponse(resp); err != nil {
-			_ = resp.Body.Close()
-			lastErr = err
-			if attempt < maxAttempts && waitGatewayCompactionRetry(ctx, retryDelay) {
-				continue
-			}
-			return nil, err
-		}
 		modelCatalogChanged := a.modelCatalogChanged(request.Credential.ID, resp.Header.Get("x-models-etag"))
+		contextWindow := parsePositiveInt64Header(resp.Header.Get("x-grok-context-window"))
+		maxCompletionTokens := parsePositiveInt64Header(resp.Header.Get("x-grok-max-completion-tokens"))
 		if !isHTTPSuccess(resp.StatusCode) {
 			result, transient, err := gatewayCompactionHTTPFailure(resp, reqURL, modelCatalogChanged, warnings)
 			if err != nil {
@@ -181,6 +187,8 @@ func (a *Adapter) forwardGatewayCompactionWithPolicy(
 			Body: io.NopCloser(bytes.NewReader(converted)), UpstreamURL: reqURL,
 			RecoveredPrimaryFailure: recoveredPrimaryFailure,
 			ModelCatalogChanged:     modelCatalogChanged,
+			ContextWindow:           contextWindow,
+			MaxCompletionTokens:     maxCompletionTokens,
 		}, nil
 	}
 	return nil, lastErr

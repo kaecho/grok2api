@@ -320,3 +320,81 @@ func TestFailureAttemptRecorderCapturesPinnedSelectionFailure(t *testing.T) {
 		t.Fatalf("account = %#v", stored[0])
 	}
 }
+
+func TestFailureAttemptRecorderCapturesGrokLimitHeaders(t *testing.T) {
+	recorder := newFailureAttemptRecorder(http.MethodPost, "/responses")
+	response := &provider.Response{
+		StatusCode: http.StatusTooManyRequests,
+		Status:     "429 Too Many Requests",
+		Header: http.Header{
+			"Content-Type":                 {"application/json"},
+			"X-Grok-Context-Window":        {"131072"},
+			"X-Grok-Max-Completion-Tokens": {"65536"},
+			"X-Models-Etag":                {"etag-hidden"},
+			"Set-Cookie":                   {"session=secret"},
+		},
+		Body:        io.NopCloser(strings.NewReader(`{"error":"rate limited"}`)),
+		UpstreamURL: "https://cli-chat-proxy.grok.com/v1/responses",
+	}
+	if err := recorder.captureResponse(account.Credential{ID: 7, Name: "build-a"}, time.Now(), response, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	diagResponse := &provider.Response{
+		StatusCode:  http.StatusBadRequest,
+		Status:      "400 Bad Request",
+		UpstreamURL: "https://cli-chat-proxy.grok.com/v1/responses",
+		Diagnostic: &provider.DiagnosticResponse{
+			StatusCode: http.StatusBadRequest,
+			Status:     "400 Bad Request",
+			Header: http.Header{
+				"x-grok-context-window":        {"262144"},
+				"x-grok-max-completion-tokens": {"32768"},
+				"Authorization":                {"Bearer secret"},
+			},
+			Body: []byte(`{"error":"prompt too long"}`),
+		},
+	}
+	if err := recorder.captureResponse(account.Credential{ID: 8, Name: "build-b"}, time.Now(), diagResponse, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	streamResponse := &provider.Response{
+		StatusCode: http.StatusOK,
+		Status:     "200 OK",
+		Header: http.Header{
+			"Content-Type":                 {"text/event-stream"},
+			"x-grok-context-window":        {"524288"},
+			"x-grok-max-completion-tokens": {"16384"},
+		},
+		UpstreamURL: "https://cli-chat-proxy.grok.com/v1/responses",
+	}
+	recorder.captureStreamFailure(
+		account.Credential{ID: 9, Name: "build-c"},
+		time.Now(),
+		streamResponse,
+		StreamFailureDiagnostic{Body: []byte(`{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_prompt_tokens"}}}`)},
+	)
+
+	stored := recorder.snapshot()
+	if len(stored) != 3 {
+		t.Fatalf("attempts = %d, want 3", len(stored))
+	}
+	want := []struct {
+		contextWindow       string
+		maxCompletionTokens string
+	}{
+		{contextWindow: "131072", maxCompletionTokens: "65536"},
+		{contextWindow: "262144", maxCompletionTokens: "32768"},
+		{contextWindow: "524288", maxCompletionTokens: "16384"},
+	}
+	for index, expected := range want {
+		headers := http.Header(stored[index].ResponseHeaders)
+		if headers.Get("X-Grok-Context-Window") != expected.contextWindow || headers.Get("X-Grok-Max-Completion-Tokens") != expected.maxCompletionTokens {
+			t.Fatalf("attempt[%d] headers = %#v", index, headers)
+		}
+		if headers.Get("Set-Cookie") != "" || headers.Get("Authorization") != "" || headers.Get("X-Models-Etag") != "" {
+			t.Fatalf("attempt[%d] leaked disallowed headers = %#v", index, headers)
+		}
+	}
+}
