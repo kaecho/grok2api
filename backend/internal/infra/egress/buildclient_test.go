@@ -29,8 +29,11 @@ func TestBuildClientUsesConfiguredResponseHeaderTimeout(t *testing.T) {
 	// Go 1.27 moved the HTTP/2 switch from TLSNextProto["h2"] to the public
 	// Transport.Protocols field; accept whichever one is enabled.
 	http2Enabled := transport.Protocols != nil && transport.Protocols.HTTP2()
-	if transport.IdleConnTimeout != 90*time.Second || transport.IdleConnTimeout != buildtransport.IdleConnTimeout || transport.MaxIdleConnsPerHost != 128 || (!http2Enabled && transport.TLSNextProto["h2"] == nil) {
+	if transport.IdleConnTimeout != buildtransport.IdleConnTimeout || transport.MaxIdleConnsPerHost != 128 || (!http2Enabled && transport.TLSNextProto["h2"] == nil) {
 		t.Fatalf("Build HTTP/2 health transport not configured: %#v", transport)
+	}
+	if transport.IdleConnTimeout != 90*time.Second {
+		t.Fatalf("idle connection timeout = %s, want 90s", transport.IdleConnTimeout)
 	}
 }
 
