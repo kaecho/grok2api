@@ -1,7 +1,11 @@
 package gateway
 
 import (
+	"fmt"
+	"regexp"
 	"testing"
+
+	"github.com/google/uuid"
 
 	accountdomain "github.com/chenyme/grok2api/backend/internal/domain/account"
 	modeldomain "github.com/chenyme/grok2api/backend/internal/domain/model"
@@ -137,4 +141,44 @@ func TestResolveBuildSessionIdentityUsesInstructionsAsSystemAnchor(t *testing.T)
 	if a.upstreamID == c.upstreamID {
 		t.Fatal("different instructions should isolate soft session")
 	}
+}
+
+func TestDigestUUIDAndSessionIdentitiesAreRFC4122V5(t *testing.T) {
+	uuidV5Pattern := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+	assertRFC4122V5 := func(label, raw string) {
+		t.Helper()
+		if !uuidV5Pattern.MatchString(raw) {
+			t.Fatalf("%s = %q does not match RFC 4122 UUIDv5 pattern", label, raw)
+		}
+		parsed, err := uuid.Parse(raw)
+		if err != nil {
+			t.Fatalf("%s = %q failed uuid.Parse: %v", label, raw, err)
+		}
+		if parsed.Version() != uuid.Version(5) {
+			t.Fatalf("%s = %q version = %d, want 5", label, raw, parsed.Version())
+		}
+		if parsed.Variant() != uuid.RFC4122 {
+			t.Fatalf("%s = %q variant = %s, want RFC4122", label, raw, parsed.Variant())
+		}
+	}
+
+	// Probe many seeds so raw SHA-256 bytes would otherwise hit non-5 versions and non-RFC4122 variants.
+	for i := 0; i < 64; i++ {
+		seed := fmt.Sprintf("grok2api:test-seed:%d", i)
+		first := digestUUID(seed)
+		second := digestUUID(seed)
+		if first != second {
+			t.Fatalf("digestUUID(%q) not deterministic: %q vs %q", seed, first, second)
+		}
+		assertRFC4122V5(seed, first)
+	}
+
+	explicit := resolveBuildSessionIdentity(7, accountdomain.ProviderBuild, "grok-4.5", "", "session-rfc4122", nil)
+	assertRFC4122V5("explicit.upstreamID", explicit.upstreamID)
+
+	soft := resolveBuildSessionIdentity(7, accountdomain.ProviderBuild, "grok-4.5", "", "", []byte(`{"messages":[{"role":"user","content":"hello"}]}`))
+	assertRFC4122V5("soft.upstreamID", soft.upstreamID)
+
+	isolated := ensureBuildComposerSessionIdentity(buildSessionIdentity{}, 7, accountdomain.ProviderBuild, modeldomain.GrokComposer25Fast, "request-rfc4122")
+	assertRFC4122V5("isolated.upstreamID", isolated.upstreamID)
 }

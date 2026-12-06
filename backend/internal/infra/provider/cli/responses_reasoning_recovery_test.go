@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/google/uuid"
+
 	"github.com/chenyme/grok2api/backend/internal/domain/account"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider/conversation"
@@ -268,19 +270,20 @@ func TestRecoverReasoningDecodeFailureLetsRecoveredForbiddenReachPlaneFallback(t
 func TestRecoverReasoningDecodeFailureResetsSessionWithoutOpaqueInput(t *testing.T) {
 	adapter, encrypted := newReasoningRecoveryTestAdapter(t)
 	var calls atomic.Int32
+	var initialSessionID, initialGroupID string
 	adapter.http.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
 		call := calls.Add(1)
 		data, _ := io.ReadAll(request.Body)
 		switch call {
 		case 1:
-			if request.Header.Get("x-grok-session-id") == "" || !strings.Contains(string(data), `"prompt_cache_key":"session-1"`) {
+			initialSessionID = request.Header.Get("x-grok-session-id")
+			initialGroupID = request.Header.Get("x-grok-conv-group-id")
+			if initialSessionID == "" || !strings.Contains(string(data), `"prompt_cache_key":"session-1"`) {
 				t.Fatalf("initial session request headers=%#v body=%s", request.Header, data)
 			}
 			return jsonHTTPResponse(request, http.StatusBadRequest, `{"error":"Could not decode the compaction blob. Ensure it is unmodified from the compact response."}`), nil
 		case 2:
-			if request.Header.Get("x-grok-session-id") != "" || request.Header.Get("x-grok-conv-id") != "" || request.Header.Get("x-grok-conv-group-id") != "" || strings.Contains(string(data), `"prompt_cache_key"`) {
-				t.Fatalf("stateless recovery headers=%#v body=%s", request.Header, data)
-			}
+			assertFreshResetSession(t, request, data, initialSessionID, initialGroupID, "session-1")
 			return jsonHTTPResponse(request, http.StatusOK, `{"id":"resp_ok","status":"completed","output":[]}`), nil
 		default:
 			t.Fatalf("unexpected call %d", call)
@@ -308,22 +311,26 @@ func TestRecoverReasoningDecodeFailureResetsSessionWithoutOpaqueInput(t *testing
 func TestRecoverReasoningDecodeFailureEscalatesFromOpaqueStripToSessionReset(t *testing.T) {
 	adapter, encrypted := newReasoningRecoveryTestAdapter(t)
 	var calls atomic.Int32
+	var initialSessionID, initialGroupID string
 	adapter.http.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
 		call := calls.Add(1)
 		data, _ := io.ReadAll(request.Body)
 		switch call {
 		case 1:
-			if !strings.Contains(string(data), `"encrypted_content":"opaque"`) || request.Header.Get("x-grok-session-id") == "" {
+			initialSessionID = request.Header.Get("x-grok-session-id")
+			initialGroupID = request.Header.Get("x-grok-conv-group-id")
+			if !strings.Contains(string(data), `"encrypted_content":"opaque"`) || initialSessionID == "" {
 				t.Fatalf("initial body=%s headers=%#v", data, request.Header)
 			}
 		case 2:
-			if strings.Contains(string(data), `"encrypted_content"`) || request.Header.Get("x-grok-session-id") == "" || !strings.Contains(string(data), `"prompt_cache_key":"session-1"`) {
+			if strings.Contains(string(data), `"encrypted_content"`) || request.Header.Get("x-grok-session-id") != initialSessionID || !strings.Contains(string(data), `"prompt_cache_key":"session-1"`) {
 				t.Fatalf("opaque downgrade body=%s headers=%#v", data, request.Header)
 			}
 		case 3:
-			if strings.Contains(string(data), `"encrypted_content"`) || strings.Contains(string(data), `"prompt_cache_key"`) || request.Header.Get("x-grok-session-id") != "" {
-				t.Fatalf("session reset body=%s headers=%#v", data, request.Header)
+			if strings.Contains(string(data), `"encrypted_content"`) {
+				t.Fatalf("session reset still had encrypted_content: %s", data)
 			}
+			assertFreshResetSession(t, request, data, initialSessionID, initialGroupID, "session-1")
 			return jsonHTTPResponse(request, http.StatusOK, `{"id":"resp_ok","status":"completed","output":[]}`), nil
 		default:
 			t.Fatalf("unexpected call %d", call)
@@ -383,22 +390,26 @@ func TestRecoverReasoningDecodeFailurePreservesRateLimitAfterOpaqueStrip(t *test
 func TestRecoverReasoningDecodeFailurePreservesRateLimitAfterSessionReset(t *testing.T) {
 	adapter, encrypted := newReasoningRecoveryTestAdapter(t)
 	var calls atomic.Int32
+	var initialSessionID, initialGroupID string
 	adapter.http.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
 		call := calls.Add(1)
 		data, _ := io.ReadAll(request.Body)
 		switch call {
 		case 1:
-			if !strings.Contains(string(data), `"encrypted_content":"opaque"`) || request.Header.Get("x-grok-session-id") == "" {
+			initialSessionID = request.Header.Get("x-grok-session-id")
+			initialGroupID = request.Header.Get("x-grok-conv-group-id")
+			if !strings.Contains(string(data), `"encrypted_content":"opaque"`) || initialSessionID == "" {
 				t.Fatalf("initial body=%s headers=%#v", data, request.Header)
 			}
 		case 2:
-			if strings.Contains(string(data), `"encrypted_content"`) || request.Header.Get("x-grok-session-id") == "" || !strings.Contains(string(data), `"prompt_cache_key":"session-1"`) {
+			if strings.Contains(string(data), `"encrypted_content"`) || request.Header.Get("x-grok-session-id") != initialSessionID || !strings.Contains(string(data), `"prompt_cache_key":"session-1"`) {
 				t.Fatalf("opaque downgrade body=%s headers=%#v", data, request.Header)
 			}
 		case 3:
-			if strings.Contains(string(data), `"encrypted_content"`) || strings.Contains(string(data), `"prompt_cache_key"`) || request.Header.Get("x-grok-session-id") != "" || request.Header.Get("x-grok-conv-id") != "" {
-				t.Fatalf("session reset body=%s headers=%#v", data, request.Header)
+			if strings.Contains(string(data), `"encrypted_content"`) {
+				t.Fatalf("session reset still had encrypted_content: %s", data)
 			}
+			assertFreshResetSession(t, request, data, initialSessionID, initialGroupID, "session-1")
 			response := jsonHTTPResponse(request, http.StatusTooManyRequests, `{"error":{"message":"rate limited after session reset"}}`)
 			response.Header.Set("Retry-After", "17")
 			return response, nil
@@ -737,21 +748,25 @@ func TestRecoverReasoningDecodeFailureKeepsReadableSummary(t *testing.T) {
 func TestRecoverReasoningDecodeFailureContinuesToSessionResetWhenStripRewords400(t *testing.T) {
 	adapter, encrypted := newReasoningRecoveryTestAdapter(t)
 	var calls atomic.Int32
+	var initialSessionID, initialGroupID string
 	adapter.http.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
 		call := calls.Add(1)
 		data, _ := io.ReadAll(request.Body)
 		switch call {
 		case 1:
+			initialSessionID = request.Header.Get("x-grok-session-id")
+			initialGroupID = request.Header.Get("x-grok-conv-group-id")
 			return jsonHTTPResponse(request, http.StatusBadRequest, `{"error":"Could not decrypt the provided encrypted_content. Ensure the value is unmodified."}`), nil
 		case 2:
-			if strings.Contains(string(data), `"encrypted_content"`) || request.Header.Get("x-grok-session-id") == "" {
+			if strings.Contains(string(data), `"encrypted_content"`) || request.Header.Get("x-grok-session-id") != initialSessionID {
 				t.Fatalf("opaque downgrade body=%s headers=%#v", data, request.Header)
 			}
 			return jsonHTTPResponse(request, http.StatusBadRequest, `{"error":"invalid request history"}`), nil
 		case 3:
-			if strings.Contains(string(data), `"encrypted_content"`) || strings.Contains(string(data), `"prompt_cache_key"`) || request.Header.Get("x-grok-session-id") != "" {
-				t.Fatalf("session reset body=%s headers=%#v", data, request.Header)
+			if strings.Contains(string(data), `"encrypted_content"`) {
+				t.Fatalf("session reset still had encrypted_content: %s", data)
 			}
+			assertFreshResetSession(t, request, data, initialSessionID, initialGroupID, "session-1")
 			return jsonHTTPResponse(request, http.StatusOK, `{"id":"resp_ok","status":"completed","output":[]}`), nil
 		default:
 			t.Fatalf("unexpected call %d", call)
@@ -796,5 +811,31 @@ func TestRecoverReasoningDecodeFailureKeepsLegacyCompactionMarkerWithoutCompacti
 	defer resp.Body.Close()
 	if calls.Load() != 2 || resp.StatusCode != http.StatusOK || !strings.Contains(resp.Header.Get("X-Grok2API-Compatibility-Warnings"), "reasoning_session_reset") {
 		t.Fatalf("calls=%d status=%d warnings=%q", calls.Load(), resp.StatusCode, resp.Header.Get("X-Grok2API-Compatibility-Warnings"))
+	}
+}
+
+func assertFreshResetSession(t *testing.T, request *http.Request, body []byte, initialSessionID, initialGroupID, oldPromptCacheKey string) {
+	t.Helper()
+	resetSessionID := request.Header.Get("x-grok-session-id")
+	parsed, err := uuid.Parse(resetSessionID)
+	if err != nil || parsed.Version() != uuid.Version(4) || parsed.Variant() != uuid.RFC4122 {
+		t.Fatalf("session reset x-grok-session-id = %q (ver=%d variant=%v err=%v), want fresh RFC 4122 UUIDv4", resetSessionID, parsed.Version(), parsed.Variant(), err)
+	}
+	if resetSessionID == initialSessionID {
+		t.Fatalf("session reset reused failed session id %q", resetSessionID)
+	}
+	if request.Header.Get("x-grok-conv-id") != resetSessionID {
+		t.Fatalf("session reset x-grok-conv-id = %q, want %q", request.Header.Get("x-grok-conv-id"), resetSessionID)
+	}
+	resetGroupID := request.Header.Get("x-grok-conv-group-id")
+	if resetGroupID != grokConversationGroupID(resetSessionID) || resetGroupID == initialGroupID {
+		t.Fatalf("session reset x-grok-conv-group-id = %q (initial=%q)", resetGroupID, initialGroupID)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("session reset body invalid JSON: %v (%s)", err, body)
+	}
+	if payload["prompt_cache_key"] != resetSessionID || payload["prompt_cache_key"] == oldPromptCacheKey {
+		t.Fatalf("session reset body prompt_cache_key = %#v, want fresh %q (old=%q)", payload["prompt_cache_key"], resetSessionID, oldPromptCacheKey)
 	}
 }

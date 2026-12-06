@@ -100,6 +100,9 @@ func TestChatMultiTurnReasoningRestoration(t *testing.T) {
 			if _, exists := item["content"]; exists {
 				t.Fatalf("opaque reasoning replay must omit content: %#v", item)
 			}
+			if _, exists := item["status"]; exists {
+				t.Fatalf("replayed reasoning must omit output-only status: %#v", item)
+			}
 		}
 	}
 }
@@ -384,4 +387,66 @@ func TestStreamReasoningReplayCommitsOnlyAfterSuccessfulTerminal(t *testing.T) {
 	if _, ok := cache.GetScoped(scope, "call_failed"); ok {
 		t.Fatal("failed stream left reasoning proof in replay cache")
 	}
+}
+
+func TestMultiTurnReasoningReplayOmitsStatusAndPatchesReasoningText(t *testing.T) {
+	cache := newReasoningCache(10, time.Hour)
+	scope := "client-session/build"
+	cache.SetScoped(scope, "call_rt", responseItem{
+		ID:        "rs_rt",
+		Type:      "reasoning",
+		Status:    "completed",
+		Encrypted: "proof-rt",
+		Summary:   []responseContent{{Type: "summary_text", Text: "plan"}},
+		Content:   []responseContent{{Text: "untyped chain"}},
+	})
+
+	assertReplayedReasoning := func(t *testing.T, converted []byte) {
+		t.Helper()
+		var payload struct {
+			Input []map[string]any `json:"input"`
+		}
+		if err := json.Unmarshal(converted, &payload); err != nil {
+			t.Fatal(err)
+		}
+		var reasoning map[string]any
+		for _, item := range payload.Input {
+			if item["type"] == "reasoning" {
+				reasoning = item
+				break
+			}
+		}
+		if reasoning == nil {
+			t.Fatalf("missing replayed reasoning item: %#v", payload.Input)
+		}
+		if _, exists := reasoning["status"]; exists {
+			t.Fatalf("replayed reasoning must omit status: %#v", reasoning)
+		}
+		contents, ok := reasoning["content"].([]any)
+		if !ok || len(contents) != 1 {
+			t.Fatalf("replayed reasoning content = %#v", reasoning["content"])
+		}
+		entry, ok := contents[0].(map[string]any)
+		if !ok || entry["type"] != "reasoning_text" || entry["text"] != "untyped chain" {
+			t.Fatalf("replayed reasoning content[0] = %#v, want reasoning_text", contents[0])
+		}
+	}
+
+	t.Run("chat", func(t *testing.T) {
+		body := []byte(`{"model":"grok-4.6","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"call_rt","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_rt","content":"ok"}]}`)
+		converted, _, err := ConvertRequestWithReasoningReplay(body, "grok-4.6", OperationChat, cache, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertReplayedReasoning(t, converted)
+	})
+
+	t.Run("messages", func(t *testing.T) {
+		body := []byte(`{"model":"grok-4.6","max_tokens":128,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"toolu_call_rt","name":"lookup","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_call_rt","content":"ok"}]}],"tools":[{"name":"lookup","input_schema":{"type":"object"}}]}`)
+		converted, _, err := ConvertRequestWithReasoningReplay(body, "grok-4.6", OperationMessages, cache, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertReplayedReasoning(t, converted)
+	})
 }

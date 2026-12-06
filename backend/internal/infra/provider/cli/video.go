@@ -18,6 +18,7 @@ import (
 
 	"github.com/chenyme/grok2api/backend/internal/domain/account"
 	mediadomain "github.com/chenyme/grok2api/backend/internal/domain/media"
+	"github.com/chenyme/grok2api/backend/internal/infra/config"
 	infraegress "github.com/chenyme/grok2api/backend/internal/infra/egress"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 )
@@ -41,10 +42,11 @@ type videoRequestProfile struct {
 }
 
 var (
-	buildVideoRequestProfile = videoRequestProfile{model: buildVideoModel, imageURLField: "image_url"}
-	// Direct XAI image and video tools use xai-grok-build/<version>, unlike the
-	// grok-shell/<version> user agent used for cli-chat-proxy sampling requests.
-	xaiVideoRequestProfile = videoRequestProfile{model: xaiVideoModel, imageURLField: "url", userAgentProduct: "xai-grok-build"}
+	// Official Imagine image and video tools always use xai-grok-build/<version>
+	// (matching xai-grok-shell media_tool_config.rs), unlike the grok-shell/<version>
+	// user agent used for cli-chat-proxy sampling requests.
+	buildVideoRequestProfile = videoRequestProfile{model: buildVideoModel, imageURLField: "image_url", userAgentProduct: "xai-grok-build"}
+	xaiVideoRequestProfile   = videoRequestProfile{model: xaiVideoModel, imageURLField: "url", userAgentProduct: "xai-grok-build"}
 )
 
 // mediaUploadSecretPattern 匹配上传路径及其中的 64-hex 一次性 token（含完整 URL 前缀）。
@@ -192,7 +194,7 @@ func (a *Adapter) GenerateVideo(ctx context.Context, request provider.VideoReque
 		if request.Progress != nil {
 			request.Progress(1)
 		}
-		return a.pollVideoJob(ctx, credential, accessToken, primaryBase, jobID, "", buildVideoRequestProfile, request.Progress)
+		return a.pollVideoJob(ctx, credential, accessToken, primaryBase, jobID, "", sessionID, buildVideoRequestProfile, request.Progress)
 	}
 	var upstream *videoUpstreamError
 	if !asVideoUpstreamError(createErr, &upstream) || !isHTTPForbidden(upstream.status) {
@@ -243,7 +245,7 @@ func (a *Adapter) generateVideoOnXAI(ctx context.Context, request provider.Video
 	if request.Progress != nil {
 		request.Progress(1)
 	}
-	return a.pollVideoJob(ctx, credential, accessToken, base, jobID, assetID, xaiVideoRequestProfile, request.Progress)
+	return a.pollVideoJob(ctx, credential, accessToken, base, jobID, assetID, sessionID, xaiVideoRequestProfile, request.Progress)
 }
 
 // DownloadVideo 通过 Build egress 拉取已完成任务的公开 CDN URL。
@@ -259,7 +261,9 @@ func (a *Adapter) DownloadVideo(ctx context.Context, credential account.Credenti
 		return nil, "", 0, err
 	}
 	// 仅保留 egress 路径上的匿名 GET；禁止 Authorization / Token-Auth / 会话身份头。
+	req.Header.Set("User-Agent", a.videoUserAgent(""))
 	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Accept-Encoding", buildAcceptEncodingHeader)
 	response, err := a.http.Do(req)
 	if err != nil {
 		return nil, "", 0, err
@@ -372,11 +376,11 @@ func videoCreatePayload(request provider.VideoRequest, uploadURL string, profile
 	return payload, nil
 }
 
-func (a *Adapter) pollVideoJob(ctx context.Context, credential account.Credential, accessToken, base, jobID, assetID string, profile videoRequestProfile, progress func(int)) (provider.VideoResult, error) {
+func (a *Adapter) pollVideoJob(ctx context.Context, credential account.Credential, accessToken, base, jobID, assetID, sessionID string, profile videoRequestProfile, progress func(int)) (provider.VideoResult, error) {
 	ticker := time.NewTicker(buildVideoPollEvery)
 	defer ticker.Stop()
 	for {
-		statusBody, err := a.doVideoJSON(ctx, credential, accessToken, http.MethodGet, base, "/videos/"+url.PathEscape(jobID), nil, profile, "", false)
+		statusBody, err := a.doVideoJSON(ctx, credential, accessToken, http.MethodGet, base, "/videos/"+url.PathEscape(jobID), nil, profile, sessionID, false)
 		if err != nil {
 			return provider.VideoResult{}, provider.WrapVideoStage(provider.VideoStagePoll, 0, err)
 		}
@@ -426,6 +430,18 @@ func videoJobSessionID(jobID string) string {
 	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(grokVideoSessionIDNamespace+key)).String()
 }
 
+func (a *Adapter) videoUserAgent(product string) string {
+	product = strings.TrimSpace(product)
+	if product == "" {
+		product = "xai-grok-build"
+	}
+	version := strings.TrimSpace(a.config().ClientVersion)
+	if version == "" {
+		version = config.RecommendedBuildClientVersion
+	}
+	return product + "/" + version
+}
+
 func (a *Adapter) doVideoJSON(ctx context.Context, credential account.Credential, accessToken, method, base, path string, body []byte, profile videoRequestProfile, sessionID string, withTrace bool) ([]byte, error) {
 	var bodyReader io.Reader
 	if len(body) > 0 {
@@ -436,22 +452,24 @@ func (a *Adapter) doVideoJSON(ctx context.Context, credential account.Credential
 	if err != nil {
 		return nil, err
 	}
-	if err := a.applyHeaders(req, credential, accessToken, profile.model, "", withTrace); err != nil {
+	modelHeader := ""
+	if withTrace {
+		modelHeader = profile.model
+	}
+	if err := a.applyHeadersWithOptions(req, credential, accessToken, modelHeader, "", buildHeaderOptions{
+		trace:            withTrace,
+		clientIdentifier: true,
+		clientMode:       false,
+	}); err != nil {
 		return nil, err
 	}
-	if withTrace && strings.TrimSpace(sessionID) != "" {
-		req.Header.Set("x-grok-session-id", strings.TrimSpace(sessionID))
+	if trimmedSession := strings.TrimSpace(sessionID); trimmedSession != "" {
+		req.Header.Set("x-grok-session-id", trimmedSession)
 	}
-	if profile.userAgentProduct != "" {
-		version := strings.TrimSpace(a.config().ClientVersion)
-		if version != "" {
-			req.Header.Set("User-Agent", profile.userAgentProduct+"/"+version)
-		}
-	}
+	req.Header.Set("User-Agent", a.videoUserAgent(profile.userAgentProduct))
 	if len(body) > 0 {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	req.Header.Set("Accept", "application/json")
 	resp, err := a.http.Do(req)
 	if err != nil {
 		return nil, err

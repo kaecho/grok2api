@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/chenyme/grok2api/backend/internal/domain/account"
+	infraegress "github.com/chenyme/grok2api/backend/internal/infra/egress"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider/conversation"
 	"github.com/chenyme/grok2api/backend/internal/infra/security"
@@ -261,6 +262,7 @@ func TestPrepareGatewayCompactionSampleMatchesGrokBuild02106(t *testing.T) {
 	prepared, err := prepareGatewayCompactionSample([]byte(`{
 		"model":"grok-4.5","stream":true,"store":true,"instructions":"client instructions",
 		"previous_response_id":"resp_old","max_output_tokens":200,
+		"reasoning":{"effort":"high","summary":"detailed"},
 		"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],
 		"input":[{"type":"message","role":"user","content":"hello"}]
 	}`))
@@ -271,8 +273,11 @@ func TestPrepareGatewayCompactionSampleMatchesGrokBuild02106(t *testing.T) {
 	if json.Unmarshal(prepared, &payload) != nil {
 		t.Fatalf("payload = %s", prepared)
 	}
-	if payload["stream"] != true || payload["store"] != false || payload["instructions"] != nil || payload["temperature"] != float64(1) || payload["tool_choice"] != "auto" {
+	if payload["stream"] != true || payload["store"] != false || payload["temperature"] != float64(1) || payload["tool_choice"] != "auto" {
 		t.Fatalf("sample controls = %#v", payload)
+	}
+	if _, exists := payload["instructions"]; exists {
+		t.Fatalf("instructions must be omitted rather than set to null: %s", prepared)
 	}
 	if _, exists := payload["previous_response_id"]; exists {
 		t.Fatalf("previous_response_id leaked: %s", prepared)
@@ -280,7 +285,8 @@ func TestPrepareGatewayCompactionSampleMatchesGrokBuild02106(t *testing.T) {
 	if _, exists := payload["max_output_tokens"]; exists {
 		t.Fatalf("max_output_tokens leaked: %s", prepared)
 	}
-	if len(payload["tools"].([]any)) != 1 || payload["reasoning"].(map[string]any)["summary"] != "concise" {
+	reasoning, _ := payload["reasoning"].(map[string]any)
+	if len(payload["tools"].([]any)) != 1 || reasoning["summary"] != "concise" || reasoning["effort"] != "high" {
 		t.Fatalf("sample tools/reasoning = %#v", payload)
 	}
 	items := payload["input"].([]any)
@@ -301,6 +307,13 @@ func TestPrepareGatewayCompactionSampleOmitsToolChoiceWithoutTools(t *testing.T)
 	}
 	if _, exists := payload["tool_choice"]; exists {
 		t.Fatalf("tool_choice without tools = %#v", payload["tool_choice"])
+	}
+	reasoning, _ := payload["reasoning"].(map[string]any)
+	if reasoning["summary"] != "concise" {
+		t.Fatalf("reasoning = %#v", reasoning)
+	}
+	if _, hasEffort := reasoning["effort"]; hasEffort {
+		t.Fatalf("unexpected effort when absent from input: %#v", reasoning)
 	}
 }
 
@@ -378,8 +391,11 @@ func TestForwardResponseEmulatesRemoteCompactionV2(t *testing.T) {
 		if json.Unmarshal(data, &payload) != nil {
 			t.Fatalf("payload = %s", data)
 		}
-		if payload["stream"] != true || payload["store"] != false || payload["instructions"] != nil || payload["tool_choice"] != "auto" {
+		if payload["stream"] != true || payload["store"] != false || payload["tool_choice"] != "auto" {
 			t.Fatalf("sample flags = %#v", payload)
+		}
+		if _, exists := payload["instructions"]; exists {
+			t.Fatalf("instructions must be omitted for compaction: %s", data)
 		}
 		if _, exists := payload["prompt_cache_key"]; exists {
 			t.Fatalf("prompt_cache_key must stay header-only for compaction: %s", data)
@@ -573,6 +589,82 @@ func TestCompactionPostProcessingFailureDoesNotRetryAnotherAccount(t *testing.T)
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusBadGateway || response.Header.Get("X-Should-Retry") != "false" {
 		t.Fatalf("status = %d, headers = %#v", response.StatusCode, response.Header)
+	}
+}
+
+func TestGatewayCompactionExcludesCloudflare525And526FromRetries(t *testing.T) {
+	for _, status := range []int{525, 526} {
+		if gatewayCompactionStatusTransient(status, "") {
+			t.Fatalf("status %d must be terminal (non-retryable)", status)
+		}
+		adapter, encrypted := newCompactionTestAdapter(t)
+		var attempts atomic.Int32
+		adapter.http.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			attempts.Add(1)
+			return jsonHTTPResponse(request, status, `{"error":"ssl handshake failed"}`), nil
+		})
+		request := compactionProviderRequest(encrypted)
+		resp, err := adapter.forwardGatewayCompactionWithPolicy(t.Context(), request, "access-token", request.Body, "", 3, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if attempts.Load() != 1 || resp.StatusCode != status {
+			t.Fatalf("status %d: attempts=%d got=%d, want 1 attempt", status, attempts.Load(), resp.StatusCode)
+		}
+	}
+	for _, status := range []int{http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, 520, 524, 529, 530} {
+		if !gatewayCompactionStatusTransient(status, "") {
+			t.Fatalf("status %d must remain retryable", status)
+		}
+	}
+}
+
+func TestGatewayCompactionRetrySetsTransientRetryAndForceHTTP1(t *testing.T) {
+	adapter, encrypted := newCompactionTestAdapter(t)
+	var attempts atomic.Int32
+	type attemptMeta struct {
+		transientRetry string
+		forceHTTP1     bool
+	}
+	var observed []attemptMeta
+	adapter.http.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		attempt := attempts.Add(1)
+		observed = append(observed, attemptMeta{
+			transientRetry: request.Header.Get("x-grok-transient-retry"),
+			forceHTTP1:     infraegress.ForceHTTP1FromContext(request.Context()),
+		})
+		if attempt < 3 {
+			return jsonHTTPResponse(request, http.StatusServiceUnavailable, `{"error":"overloaded"}`), nil
+		}
+		return sseResponse(http.StatusOK, compactionSampleSSE("resp_retry_ok", healthyCompactionSummary()), request), nil
+	})
+	request := compactionProviderRequest(encrypted)
+	prepared, compatibility, err := normalizeResponsesRequest(request.Body, request.Model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err = prepareGatewayCompactionSample(prepared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := adapter.forwardGatewayCompactionWithPolicy(t.Context(), request, "access-token", prepared, compatibility.warningHeader(), 3, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(observed) != 3 {
+		t.Fatalf("status=%d observed=%+v", resp.StatusCode, observed)
+	}
+	want := []attemptMeta{
+		{transientRetry: "", forceHTTP1: false},
+		{transientRetry: "1", forceHTTP1: true},
+		{transientRetry: "2", forceHTTP1: false},
+	}
+	for i := range want {
+		if observed[i] != want[i] {
+			t.Fatalf("attempt %d = %+v, want %+v", i+1, observed[i], want[i])
+		}
 	}
 }
 

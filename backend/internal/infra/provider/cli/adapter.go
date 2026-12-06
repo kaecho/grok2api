@@ -13,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -225,8 +226,9 @@ func (t *buildDirectTransport) UpdateResponseHeaderTimeout(responseHeaderTimeout
 func newBuildHTTPTransport(responseHeaderTimeout time.Duration) *http.Transport {
 	transport := &http.Transport{
 		Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true,
+		DialContext:  (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		MaxIdleConns: 256, MaxIdleConnsPerHost: 128, MaxConnsPerHost: 256,
-		IdleConnTimeout: buildtransport.IdleConnTimeout, TLSHandshakeTimeout: 10 * time.Second,
+		IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second,
 		ResponseHeaderTimeout: normalizeBuildResponseHeaderTimeout(responseHeaderTimeout),
 		ExpectContinueTimeout: time.Second,
 	}
@@ -242,6 +244,7 @@ func newBuildHTTPTransport(responseHeaderTimeout time.Duration) *http.Transport 
 func newBuildHTTP1Transport(responseHeaderTimeout time.Duration) *http.Transport {
 	return &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		ForceAttemptHTTP2:     false,
 		TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
 		DisableKeepAlives:     true,
@@ -350,10 +353,16 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 			return invalidResponsesResponse(err), nil
 		}
 	}
+	originalPromptCacheKey := strings.TrimSpace(request.PromptCacheKey)
+	sessionRequest := request
+	if originalPromptCacheKey == "" && isResponsesPostRequest(request.Method, request.Path) {
+		sessionRequest.PromptCacheKey = uuid.NewString()
+	}
+	allowSessionReset := originalPromptCacheKey != ""
 	if len(body) > 0 && request.Method == http.MethodPost {
 		if !compactionRequested {
 			allowClientTools := request.AllowClientToolCacheRoute || (account.RoutingCandidate{Credential: request.Credential, Billing: request.Billing}).IsKnownFreeBuild()
-			body, cacheRoute, err = prepareBuildPromptCacheRoute(body, request.Operation, request.Model, request.PromptCacheKey, allowClientTools)
+			body, cacheRoute, err = prepareBuildPromptCacheRoute(body, request.Operation, request.Model, originalPromptCacheKey, allowClientTools)
 			if err != nil {
 				err = fmt.Errorf("准备 Build prompt cache 路由: %w", err)
 				if request.Operation == conversation.OperationChat || request.Operation == conversation.OperationMessages {
@@ -361,7 +370,7 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 				}
 				return invalidResponsesResponse(err), nil
 			}
-			body, err = injectPromptCacheKey(body, request.PromptCacheKey)
+			body, err = injectPromptCacheKey(body, sessionRequest.PromptCacheKey)
 			if err != nil {
 				err = fmt.Errorf("写入 prompt_cache_key: %w", err)
 				if request.Operation == conversation.OperationChat || request.Operation == conversation.OperationMessages {
@@ -385,14 +394,14 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 	// encrypted reasoning is portable across accounts on that plane.
 	replayBaseBody := body
 	body, replayKey := a.applyReasoningReplay(ctx, request, replayBaseBody, base)
-	call := a.doResponseRequest(ctx, request, accessToken, body, base)
+	call := a.doResponseRequest(ctx, sessionRequest, accessToken, body, base)
 	if call.err != nil {
 		return nil, call.err
 	}
 	if err := decodeCompressedResponse(call.response); err != nil {
 		return nil, err
 	}
-	call, reasoningRecovery, recoveryErr := a.recoverReasoningDecodeFailure(ctx, request, accessToken, body, base, replayKey, call)
+	call, reasoningRecovery, recoveryErr := a.recoverReasoningDecodeFailure(ctx, sessionRequest, accessToken, body, base, replayKey, call, allowSessionReset)
 	if recoveryErr != nil {
 		return nil, recoveryErr
 	}
@@ -416,14 +425,14 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 			if fallbackBase != "" && !strings.EqualFold(fallbackBase, base) {
 				fallbackBody, fallbackReplayKey := a.applyReasoningReplay(ctx, request, replayBaseBody, fallbackBase)
 				fallbackCtx := infraegress.WithPhysicalCallStage(ctx, "plane_fallback")
-				fallbackCall := a.doResponseRequest(fallbackCtx, request, accessToken, fallbackBody, fallbackBase)
+				fallbackCall := a.doResponseRequest(fallbackCtx, sessionRequest, accessToken, fallbackBody, fallbackBase)
 				fallbackErr := fallbackCall.err
 				if fallbackErr == nil {
 					fallbackErr = decodeCompressedResponse(fallbackCall.response)
 				}
 				fallbackRecovery := reasoningRecoveryOutcome{}
 				if fallbackErr == nil {
-					fallbackCall, fallbackRecovery, fallbackErr = a.recoverReasoningDecodeFailure(ctx, request, accessToken, fallbackBody, fallbackBase, fallbackReplayKey, fallbackCall)
+					fallbackCall, fallbackRecovery, fallbackErr = a.recoverReasoningDecodeFailure(ctx, sessionRequest, accessToken, fallbackBody, fallbackBase, fallbackReplayKey, fallbackCall, allowSessionReset)
 				}
 				if fallbackErr == nil && isHTTPSuccess(fallbackCall.response.StatusCode) {
 					recoveredPrimaryFailure = bufferedFailureDiagnostic(primaryResp, primaryBody, primaryTruncated)
@@ -684,7 +693,11 @@ func (a *Adapter) doResponseRequest(ctx context.Context, request provider.Respon
 		return call
 	}
 	call.upstreamURL = req.URL.String()
-	if err := a.applyHeaders(req, request.Credential, accessToken, request.Model, request.PromptCacheKey, true); err != nil {
+	effectivePromptCacheKey := strings.TrimSpace(request.PromptCacheKey)
+	if effectivePromptCacheKey == "" && isResponsesPostRequest(request.Method, request.Path) {
+		effectivePromptCacheKey = uuid.NewString()
+	}
+	if err := a.applyHeaders(req, request.Credential, accessToken, request.Model, effectivePromptCacheKey, true); err != nil {
 		call.err = err
 		return call
 	}
@@ -712,8 +725,6 @@ func (a *Adapter) doResponseRequest(ctx context.Context, request provider.Respon
 			req.Header.Set("x-grok-doom-loop-check", "1024")
 			req.Header.Set("x-grok-exact-repetition-check", "64")
 		}
-	} else {
-		req.Header.Set("Accept", "application/json")
 	}
 	// Streaming requests already receive transport/semantic idle protection.
 	// Non-streaming text inference needs its own cancel-cause-aware body timer:
@@ -1027,7 +1038,12 @@ func (a *Adapter) listModelsAt(ctx context.Context, credential account.Credentia
 	if err != nil {
 		return nil, 0, err
 	}
-	if err := a.applyHeaders(req, credential, accessToken, "", "", false); err != nil {
+	if err := a.applyHeadersWithOptions(req, credential, accessToken, "", "", buildHeaderOptions{
+		clientIdentifier: false,
+		clientMode:       true,
+		proxyUserID:      true,
+		proxyEmail:       true,
+	}); err != nil {
 		return nil, 0, err
 	}
 	resp, err := a.http.Do(req)
@@ -1214,7 +1230,25 @@ func (a *Adapter) MarshalCredentials(values []provider.CredentialSeed) ([]byte, 
 	return marshalCredentials(values)
 }
 
+type buildHeaderOptions struct {
+	trace            bool
+	clientIdentifier bool
+	clientMode       bool
+	proxyUserID      bool
+	proxyEmail       bool
+}
+
 func (a *Adapter) applyHeaders(req *http.Request, credential account.Credential, accessToken, model, promptCacheKey string, trace bool) error {
+	return a.applyHeadersWithOptions(req, credential, accessToken, model, promptCacheKey, buildHeaderOptions{
+		trace:            trace,
+		clientIdentifier: true,
+		clientMode:       true,
+		proxyUserID:      !trace,
+		proxyEmail:       !trace,
+	})
+}
+
+func (a *Adapter) applyHeadersWithOptions(req *http.Request, credential account.Credential, accessToken, model, promptCacheKey string, opts buildHeaderOptions) error {
 	cfg := a.config()
 	proxyPlane := a.isProxyPlane(req.URL.String())
 	req.Header.Set("Authorization", "Bearer "+accessToken)
@@ -1222,13 +1256,15 @@ func (a *Adapter) applyHeaders(req *http.Request, credential account.Credential,
 		req.Header.Set("X-XAI-Token-Auth", cfg.TokenAuth)
 	}
 	req.Header.Set("x-grok-client-version", cfg.ClientVersion)
-	req.Header.Set("x-grok-client-identifier", cfg.ClientIdentifier)
-	req.Header.Set("x-grok-client-mode", "headless")
+	if opts.clientIdentifier {
+		req.Header.Set("x-grok-client-identifier", cfg.ClientIdentifier)
+	}
+	if opts.clientMode {
+		req.Header.Set("x-grok-client-mode", "interactive")
+	}
 
-	if trace {
+	if opts.trace {
 		requestID := uuid.NewString()
-		// Set x-grok-conv-id and session-id only when a stable session exists.
-		// Never generate a random UUID per request; it breaks xAI session affinity and keeps cached_tokens at zero.
 		sessionID, err := grokSessionID(promptCacheKey)
 		if err != nil {
 			return err
@@ -1260,20 +1296,27 @@ func (a *Adapter) applyHeaders(req *http.Request, credential account.Credential,
 		}
 		req.Header.Set("traceparent", "00-"+traceID+"-"+spanID+"-01")
 	} else if proxyPlane {
-		if credential.UserID != "" {
+		if opts.proxyUserID && credential.UserID != "" {
 			req.Header.Set("x-userid", credential.UserID)
 		}
-		if credential.Email != "" {
+		if opts.proxyEmail && credential.Email != "" {
 			req.Header.Set("x-email", credential.Email)
 		}
 	}
-	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Accept-Encoding", buildAcceptEncodingHeader)
 	req.Header.Set("User-Agent", cfg.UserAgent)
 	if trimmedModel := strings.TrimSpace(model); trimmedModel != "" {
 		req.Header.Set("x-grok-model-override", trimmedModel)
 	}
 	return nil
+}
+
+func isResponsesPostRequest(method, path string) bool {
+	if !strings.EqualFold(strings.TrimSpace(method), http.MethodPost) {
+		return false
+	}
+	normalized := normalizeBuildAPIPath(path)
+	return normalized == "/responses" || normalized == "/responses/compact"
 }
 
 const grokAgentIDNamespace = "xai:grok-build:agent-id:"
@@ -1295,7 +1338,9 @@ func (a *Adapter) grokAgentID(credential account.Credential) string {
 }
 
 // grokSessionID converts a stable session key to the upstream x-grok-conv-id.
-// An empty key returns an empty string; stateless requests never receive a random ID.
+// Valid UUID inputs are canonicalized; non-UUID strings are hashed into a
+// deterministic RFC 4122 UUIDv5. An empty key returns an empty string (POST
+// /responses callers generate a fresh UUIDv4 before applying headers).
 func grokSessionID(promptCacheKey string) (string, error) {
 	key := strings.TrimSpace(promptCacheKey)
 	if key == "" {
@@ -1304,7 +1349,7 @@ func grokSessionID(promptCacheKey string) (string, error) {
 	if parsed, err := uuid.Parse(key); err == nil {
 		return parsed.String(), nil
 	}
-	return uuid.NewHash(sha256.New(), uuid.NameSpaceURL, []byte("grok2api:session:"+key), 8).String(), nil
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte("grok2api:session:"+key)).String(), nil
 }
 
 // grokConversationGroupIDNamespace mirrors xai-grok-shell `CONVERSATION_GROUP_NAMESPACE`.
@@ -1356,7 +1401,12 @@ func (a *Adapter) getBilling(ctx context.Context, credential account.Credential,
 	if err != nil {
 		return account.Billing{}, err
 	}
-	if err := a.applyHeaders(req, credential, accessToken, "", "", false); err != nil {
+	if err := a.applyHeadersWithOptions(req, credential, accessToken, "", "", buildHeaderOptions{
+		clientIdentifier: false,
+		clientMode:       true,
+		proxyUserID:      true,
+		proxyEmail:       false,
+	}); err != nil {
 		return account.Billing{}, err
 	}
 	resp, err := a.http.Do(req)
@@ -1385,7 +1435,12 @@ func (a *Adapter) getSubscriptionTier(ctx context.Context, credential account.Cr
 	if err != nil {
 		return "", err
 	}
-	if err := a.applyHeaders(req, credential, accessToken, "", "", false); err != nil {
+	if err := a.applyHeadersWithOptions(req, credential, accessToken, "", "", buildHeaderOptions{
+		clientIdentifier: false,
+		clientMode:       true,
+		proxyUserID:      false,
+		proxyEmail:       false,
+	}); err != nil {
 		return "", err
 	}
 	resp, err := a.http.Do(req)

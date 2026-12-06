@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -145,6 +147,9 @@ func TestOAuthDeviceFlowMatchesOfficialWireContract(t *testing.T) {
 		if request.Header.Get("User-Agent") != "grok-shell/0.2.111 (linux; x86_64)" {
 			t.Fatalf("User-Agent = %q", request.Header.Get("User-Agent"))
 		}
+		if request.Header.Get("Accept") != "" || request.Header.Get("Accept-Encoding") != "gzip, br, deflate" {
+			t.Fatalf("OAuth headers = %#v", request.Header)
+		}
 		if request.Header.Get("x-grok-client-version") != version {
 			t.Fatalf("client version = %q, want %q", request.Header.Get("x-grok-client-version"), version)
 		}
@@ -231,6 +236,9 @@ func TestOAuthRefreshClassifiesPermanentAndTransientFailures(t *testing.T) {
 				if request.Header.Get("User-Agent") != "grok-shell/0.2.111 (linux; x86_64)" {
 					t.Fatalf("refresh User-Agent = %q", request.Header.Get("User-Agent"))
 				}
+				if request.Header.Get("Accept") != "" || request.Header.Get("Accept-Encoding") != "gzip, br, deflate" {
+					t.Fatalf("refresh OAuth headers = %#v", request.Header)
+				}
 				if request.FormValue("grant_type") != "refresh_token" || request.FormValue("refresh_token") != "refresh" {
 					t.Fatalf("form = %#v", request.Form)
 				}
@@ -285,5 +293,46 @@ func TestOAuthScopeMatchesOfficialPersonalAccountContract(t *testing.T) {
 		if values[index] != want[index] {
 			t.Fatalf("scope[%d] = %q, want %q", index, values[index], want[index])
 		}
+	}
+}
+
+func TestOAuthDecodesCompressedDeviceAndRefreshResponses(t *testing.T) {
+	gzipJSON := func(body string) *http.Response {
+		var buf bytes.Buffer
+		w := gzip.NewWriter(&buf)
+		_, _ = w.Write([]byte(body))
+		_ = w.Close()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}, "Content-Encoding": []string{"gzip"}},
+			Body:       io.NopCloser(bytes.NewReader(buf.Bytes())),
+		}
+	}
+	httpClient := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		if request.Header.Get("Accept") != "" || request.Header.Get("Accept-Encoding") != "gzip, br, deflate" {
+			t.Fatalf("OAuth compression headers = %#v", request.Header)
+		}
+		switch request.URL.Path {
+		case "/oauth2/device/code":
+			return gzipJSON(`{"device_code":"dev_gz","user_code":"GZ-1234","verification_uri":"https://auth.x.ai/activate","interval":5,"expires_in":1800}`), nil
+		case "/oauth2/token":
+			return gzipJSON(`{"access_token":"acc_gz","refresh_token":"rt_gz","expires_in":3600}`), nil
+		default:
+			t.Fatalf("unexpected path %s", request.URL.Path)
+			return nil, nil
+		}
+	})}
+	client := newOAuthClient(httpClient, func() string { return "1.0.60" }, func() string { return "grok-shell/1.0.60 (linux; x86_64)" })
+	auth, err := client.startDevice(context.Background())
+	if err != nil || auth.DeviceCode != "dev_gz" || auth.UserCode != "GZ-1234" {
+		t.Fatalf("startDevice = (%+v, %v)", auth, err)
+	}
+	polled, err := client.pollDevice(context.Background(), auth.DeviceCode)
+	if err != nil || polled.AccessToken != "acc_gz" || polled.RefreshToken != "rt_gz" {
+		t.Fatalf("pollDevice = (%+v, %v)", polled, err)
+	}
+	refreshed, err := client.refresh(context.Background(), "old_rt")
+	if err != nil || refreshed.AccessToken != "acc_gz" || refreshed.RefreshToken != "rt_gz" {
+		t.Fatalf("refresh = (%+v, %v)", refreshed, err)
 	}
 }

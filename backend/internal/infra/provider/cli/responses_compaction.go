@@ -135,8 +135,9 @@ func expandGatewayCompactionHistory(body []byte, codec *gatewayCompactionCodec, 
 }
 
 // prepareGatewayCompactionSample mirrors Grok Build full-replace
-// sampling: normal /responses SSE, instructions=null, tools retained with
-// tool_choice=auto, concise reasoning summary, and the canonical final user prompt.
+// sampling: normal /responses SSE, instructions omitted, tools retained with
+// tool_choice=auto, concise reasoning summary (preserving existing effort for
+// KV-cache alignment), and the canonical final user prompt.
 func prepareGatewayCompactionSample(body []byte) ([]byte, error) {
 	var payload map[string]any
 	if err := json.Unmarshal(body, &payload); err != nil {
@@ -150,7 +151,7 @@ func prepareGatewayCompactionSample(body []byte) ([]byte, error) {
 		"type": "message", "role": "user", "content": gatewayCompactionPrompt,
 	})
 	payload["input"] = items
-	payload["instructions"] = nil
+	delete(payload, "instructions")
 	payload["stream"] = true
 	payload["store"] = false
 	payload["temperature"] = 1.0
@@ -160,7 +161,13 @@ func prepareGatewayCompactionSample(body []byte) ([]byte, error) {
 	} else {
 		delete(payload, "tool_choice")
 	}
-	payload["reasoning"] = map[string]any{"summary": "concise"}
+	reasoning := map[string]any{"summary": "concise"}
+	if existing, ok := payload["reasoning"].(map[string]any); ok {
+		if effort, ok := existing["effort"].(string); ok && strings.TrimSpace(effort) != "" {
+			reasoning["effort"] = strings.TrimSpace(effort)
+		}
+	}
+	payload["reasoning"] = reasoning
 	for _, field := range []string{
 		"previous_response_id", "text", "response_format", "max_output_tokens", "max_completion_tokens",
 	} {

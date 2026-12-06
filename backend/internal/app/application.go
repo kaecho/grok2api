@@ -430,7 +430,6 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*Applicat
 	buildVersionCheckService := buildversioncheckapp.NewService(
 		settingsService,
 		buildversioncheckapp.WithLogger(logger),
-		buildversioncheckapp.WithUserAgent("grok2api/"+buildinfo.CurrentVersion()),
 	)
 
 	startup := newStartupState(len(windows))

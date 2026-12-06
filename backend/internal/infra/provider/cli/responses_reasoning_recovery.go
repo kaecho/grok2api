@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/google/uuid"
+
 	infraegress "github.com/chenyme/grok2api/backend/internal/infra/egress"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 	"github.com/chenyme/grok2api/backend/internal/infra/security"
@@ -84,7 +86,7 @@ func (o reasoningRecoveryOutcome) appendWarnings(header http.Header) {
 
 // recoverReasoningDecodeFailure 只处理上游在生成前明确返回的 opaque reasoning 解码失败。
 // 恢复始终留在同一账号和同一 Build/XAI 平面：先移除 encrypted_content 并保留可读摘要，
-// 若仍为 400 再清空服务端会话身份重试。最终仍失败时返回原始 400 和内部失败标记，由网关换号。
+// 若仍为 400 再切换全新的 UUIDv4 会话身份重试。最终仍失败时返回原始 400 和内部失败标记，由网关换号。
 func (a *Adapter) recoverReasoningDecodeFailure(
 	ctx context.Context,
 	request provider.ResponseResourceRequest,
@@ -93,6 +95,7 @@ func (a *Adapter) recoverReasoningDecodeFailure(
 	base string,
 	replayKey string,
 	initialCall responseCall,
+	allowSessionReset bool,
 ) (responseCall, reasoningRecoveryOutcome, error) {
 	response := initialCall.response
 	if response == nil || response.StatusCode != http.StatusBadRequest {
@@ -127,7 +130,7 @@ func (a *Adapter) recoverReasoningDecodeFailure(
 
 	portableBody, encryptedChanged := stripReasoningEncryptedContent(body)
 	if encryptedChanged {
-		retryCall := a.retryReasoningRecovery(ctx, request, accessToken, portableBody, base, false)
+		retryCall := a.retryReasoningRecovery(ctx, request, accessToken, portableBody, base, "")
 		if retryCall.err != nil {
 			a.logReasoningRecovery(request, base, "encrypted_content", "transport_failed", 0, retryCall.err)
 			_ = original.Body.Close()
@@ -169,13 +172,14 @@ func (a *Adapter) recoverReasoningDecodeFailure(
 		a.logReasoningRecovery(request, base, "encrypted_content", retryResult, retryCall.response.StatusCode, nil)
 	}
 
-	if !canResetReasoningSession(request, portableBody) {
+	if !canResetReasoningSession(request, portableBody, allowSessionReset) {
 		a.logReasoningRecovery(request, base, "session_reset", "not_safe", 0, nil)
 		out.failed = true
 		return originalCall, out, nil
 	}
-	statelessBody := removePromptCacheKey(portableBody)
-	retryCall := a.retryReasoningRecovery(ctx, request, accessToken, statelessBody, base, true)
+	freshSessionID := newFreshReasoningSessionID(request.PromptCacheKey)
+	resetBody := replacePromptCacheKey(portableBody, freshSessionID)
+	retryCall := a.retryReasoningRecovery(ctx, request, accessToken, resetBody, base, freshSessionID)
 	if retryCall.err != nil {
 		a.logReasoningRecovery(request, base, "session_reset", "transport_failed", 0, retryCall.err)
 		_ = original.Body.Close()
@@ -213,20 +217,21 @@ func (a *Adapter) recoverReasoningDecodeFailure(
 }
 
 // retryReasoningRecovery 使用新的幂等键执行同账号、同平面的恢复调用。
-func (a *Adapter) retryReasoningRecovery(ctx context.Context, request provider.ResponseResourceRequest, accessToken string, body []byte, base string, resetSession bool) responseCall {
+// 当 resetSessionID 非空时，使用全新 UUIDv4 替换失败的会话身份并清空 turn index。
+func (a *Adapter) retryReasoningRecovery(ctx context.Context, request provider.ResponseResourceRequest, accessToken string, body []byte, base, resetSessionID string) responseCall {
 	retryRequest := request
 	retryRequest.IdempotencyID, _ = security.NewOpaqueToken(18)
 	stage := "reasoning_replay"
-	if resetSession {
-		retryRequest.PromptCacheKey = ""
+	if resetSessionID != "" {
+		retryRequest.PromptCacheKey = resetSessionID
 		retryRequest.GrokTurnIndex = ""
 		stage = "reasoning_session_reset"
 	}
 	return a.doResponseRequest(infraegress.WithPhysicalCallStage(ctx, stage), retryRequest, accessToken, body, base)
 }
 
-func canResetReasoningSession(request provider.ResponseResourceRequest, body []byte) bool {
-	if request.Method != http.MethodPost || strings.TrimSpace(request.PromptCacheKey) == "" {
+func canResetReasoningSession(request provider.ResponseResourceRequest, body []byte, allowSessionReset bool) bool {
+	if !allowSessionReset || request.Method != http.MethodPost || strings.TrimSpace(request.PromptCacheKey) == "" {
 		return false
 	}
 	var payload map[string]any
@@ -237,17 +242,23 @@ func canResetReasoningSession(request provider.ResponseResourceRequest, body []b
 	return strings.TrimSpace(previousResponseID) == ""
 }
 
-func removePromptCacheKey(body []byte) []byte {
-	var payload map[string]any
-	if json.Unmarshal(body, &payload) != nil {
-		return body
+func newFreshReasoningSessionID(previousKey string) string {
+	prevSessionID, _ := grokSessionID(previousKey)
+	for range 4 {
+		candidate := uuid.NewString()
+		if candidate != previousKey && candidate != prevSessionID {
+			return candidate
+		}
 	}
-	delete(payload, "prompt_cache_key")
-	encoded, err := json.Marshal(payload)
+	return uuid.NewString()
+}
+
+func replacePromptCacheKey(body []byte, promptCacheKey string) []byte {
+	updated, err := injectPromptCacheKey(body, promptCacheKey)
 	if err != nil {
 		return body
 	}
-	return encoded
+	return updated
 }
 
 func (a *Adapter) logReasoningRecovery(request provider.ResponseResourceRequest, base, stage, result string, status int, err error) {

@@ -97,8 +97,10 @@ func TestSnapshotIdleDefaultsAndJSON(t *testing.T) {
 func TestCheckPrimaryEndpointSuccess(t *testing.T) {
 	now := time.Date(2026, 12, 5, 15, 0, 0, 0, time.UTC)
 	var requested []string
+	var seenUA string
 	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		requested = append(requested, req.URL.String())
+		seenUA = req.Header.Get("User-Agent")
 		if req.URL.String() != DefaultPrimaryURL {
 			t.Fatalf("unexpected fallback call to %s", req.URL.String())
 		}
@@ -119,6 +121,10 @@ func TestCheckPrimaryEndpointSuccess(t *testing.T) {
 	if len(requested) != 1 {
 		t.Fatalf("requested = %v", requested)
 	}
+	wantUA := DefaultUserAgent(config.RecommendedBuildClientVersion)
+	if seenUA != wantUA || strings.Contains(strings.ToLower(seenUA), "grok2api") {
+		t.Fatalf("outbound User-Agent = %q, want %q", seenUA, wantUA)
+	}
 }
 
 func TestCheckFallbackChainPrimaryToGCSToNPM(t *testing.T) {
@@ -126,6 +132,10 @@ func TestCheckFallbackChainPrimaryToGCSToNPM(t *testing.T) {
 		var calls []string
 		client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			calls = append(calls, req.URL.String())
+			ua := req.Header.Get("User-Agent")
+			if !strings.HasPrefix(ua, "grok-shell/") || strings.Contains(strings.ToLower(ua), "grok2api") {
+				t.Fatalf("unexpected User-Agent %q on %s", ua, req.URL.String())
+			}
 			switch req.URL.String() {
 			case DefaultPrimaryURL:
 				return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader("unavailable")), Header: make(http.Header)}, nil
@@ -150,6 +160,10 @@ func TestCheckFallbackChainPrimaryToGCSToNPM(t *testing.T) {
 		var calls []string
 		client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			calls = append(calls, req.URL.String())
+			ua := req.Header.Get("User-Agent")
+			if !strings.HasPrefix(ua, "grok-shell/") || strings.Contains(strings.ToLower(ua), "grok2api") {
+				t.Fatalf("unexpected User-Agent %q on %s", ua, req.URL.String())
+			}
 			switch req.URL.String() {
 			case DefaultPrimaryURL:
 				return nil, errors.New("connection reset")
@@ -579,4 +593,117 @@ func TestAutoSyncHandlesOptimisticLockConflictByReloading(t *testing.T) {
 	if got := settingsSvc.Get(); got.Revision <= seedSnap.Revision || got.Config.Server.MaxConcurrentRequests != 4096 {
 		t.Fatalf("concurrent update was lost during retry: %#v", got)
 	}
+}
+
+type settingsStoreStub struct {
+	pb settingsapp.ProviderBuildConfig
+}
+
+func (s settingsStoreStub) Get() settingsapp.Snapshot {
+	return settingsapp.Snapshot{
+		Config: settingsapp.EditableConfig{
+			ProviderBuild: s.pb,
+		},
+	}
+}
+
+func (s settingsStoreStub) UpdateProviderBuildClientVersion(context.Context, uint64, string, string) (settingsapp.Snapshot, error) {
+	return s.Get(), nil
+}
+
+func (s settingsStoreStub) ReloadPersisted(context.Context) error {
+	return nil
+}
+
+func TestCheckOutboundUserAgentNeverLeaksGrok2API(t *testing.T) {
+	t.Run("configured_provider_build_ua_used_across_endpoints_and_updates_after_sync", func(t *testing.T) {
+		cfg := testConfig(t)
+		cfg.Provider.Build.ClientVersion = "1.0.88"
+		cfg.Provider.Build.UserAgent = "grok-shell/1.0.88 (darwin; arm64)"
+		cfg.Provider.Build.AutoSyncClientVersion = true
+		repo := &settingsRepoStub{}
+		settingsSvc := settingsapp.NewService(cfg, time.Time{}, 0, repo, nil, nil)
+
+		var seen []string
+		pass := 0
+		client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			ua := req.Header.Get("User-Agent")
+			seen = append(seen, ua)
+			if strings.Contains(strings.ToLower(ua), "grok2api") {
+				t.Fatalf("User-Agent leaked grok2api identifier: %q", ua)
+			}
+			if pass == 0 {
+				switch req.URL.String() {
+				case DefaultPrimaryURL:
+					return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader("down")), Header: make(http.Header)}, nil
+				case DefaultGCSURL:
+					return &http.Response{StatusCode: http.StatusBadGateway, Body: io.NopCloser(strings.NewReader("down")), Header: make(http.Header)}, nil
+				case DefaultNPMURL:
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"latest":"1.0.104"}`)), Header: make(http.Header)}, nil
+				}
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("1.0.104")), Header: make(http.Header)}, nil
+		})}
+
+		checker := NewService(settingsSvc, WithHTTPClient(client))
+		result, err := checker.CheckAndAutoSync(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !result.Applied || len(seen) != 3 {
+			t.Fatalf("first sync result=%#v seen=%v", result, seen)
+		}
+		for i, ua := range seen {
+			if ua != "grok-shell/1.0.88 (darwin; arm64)" {
+				t.Fatalf("pass 0 request %d UA = %q, want %q", i, ua, "grok-shell/1.0.88 (darwin; arm64)")
+			}
+		}
+
+		pass = 1
+		seen = nil
+		checker.Check(context.Background())
+		if len(seen) != 1 || seen[0] != "grok-shell/1.0.104 (darwin; arm64)" {
+			t.Fatalf("pass 1 seen UAs = %v, want [grok-shell/1.0.104 (darwin; arm64)]", seen)
+		}
+	})
+
+	t.Run("empty_ua_falls_back_to_current_client_version", func(t *testing.T) {
+		var gotUA string
+		client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			gotUA = req.Header.Get("User-Agent")
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("1.0.104")), Header: make(http.Header)}, nil
+		})}
+		checker := NewService(settingsStoreStub{pb: settingsapp.ProviderBuildConfig{ClientVersion: "1.0.77"}}, WithHTTPClient(client))
+		checker.Check(context.Background())
+		if gotUA != "grok-shell/1.0.77 (linux; x86_64)" {
+			t.Fatalf("User-Agent = %q, want %q", gotUA, "grok-shell/1.0.77 (linux; x86_64)")
+		}
+	})
+
+	t.Run("empty_ua_and_version_falls_back_to_recommended_default", func(t *testing.T) {
+		var gotUA string
+		client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			gotUA = req.Header.Get("User-Agent")
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("1.0.104")), Header: make(http.Header)}, nil
+		})}
+		checker := NewService(settingsStoreStub{}, WithHTTPClient(client))
+		checker.Check(context.Background())
+		wantUA := DefaultUserAgent(config.RecommendedBuildClientVersion)
+		if gotUA != wantUA || strings.Contains(strings.ToLower(gotUA), "grok2api") {
+			t.Fatalf("User-Agent = %q, want %q", gotUA, wantUA)
+		}
+	})
+
+	t.Run("explicit_with_user_agent_override_applies", func(t *testing.T) {
+		var gotUA string
+		client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			gotUA = req.Header.Get("User-Agent")
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("1.0.104")), Header: make(http.Header)}, nil
+		})}
+		checker := NewService(nil, WithHTTPClient(client), WithUserAgent("grok-shell/1.0.99 (linux; arm64)"))
+		checker.Check(context.Background())
+		if gotUA != "grok-shell/1.0.99 (linux; arm64)" {
+			t.Fatalf("User-Agent = %q, want %q", gotUA, "grok-shell/1.0.99 (linux; arm64)")
+		}
+	})
 }

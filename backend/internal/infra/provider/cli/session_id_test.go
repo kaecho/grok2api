@@ -1,6 +1,10 @@
 package cli
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/google/uuid"
+)
 
 func TestGrokSessionIDEmptyWhenNoKey(t *testing.T) {
 	got, err := grokSessionID("")
@@ -21,6 +25,10 @@ func TestGrokSessionIDStableForSameKey(t *testing.T) {
 	first, err := grokSessionID("client-session")
 	if err != nil || first == "" {
 		t.Fatalf("first = %q err=%v", first, err)
+	}
+	parsed, err := uuid.Parse(first)
+	if err != nil || parsed.Version() != uuid.Version(5) || parsed.Variant() != uuid.RFC4122 {
+		t.Fatalf("derived session id = %q (version=%d variant=%v err=%v), want RFC 4122 UUIDv5", first, parsed.Version(), parsed.Variant(), err)
 	}
 	second, err := grokSessionID("client-session")
 	if err != nil || second != first {

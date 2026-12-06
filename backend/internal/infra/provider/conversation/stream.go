@@ -954,9 +954,14 @@ func consumeSSE(source io.Reader, handle func(string, []byte) error) error {
 	reader := bufio.NewReaderSize(source, 64<<10)
 	var event string
 	var data strings.Builder
+	firstLine := true
 	for {
 		line, err := reader.ReadString('\n')
 		if line != "" {
+			if firstLine {
+				line = strings.TrimPrefix(line, "\xef\xbb\xbf")
+				firstLine = false
+			}
 			line = strings.TrimRight(line, "\r\n")
 			switch {
 			case strings.HasPrefix(line, "event:"):

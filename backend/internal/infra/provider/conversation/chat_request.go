@@ -467,14 +467,13 @@ func markReasoningEmitted(ids, encrypted map[string]struct{}, item responseItem)
 
 func reasoningInputItem(item responseItem) map[string]any {
 	payload := map[string]any{
-		"type":   "reasoning",
-		"id":     item.ID,
-		"status": "completed",
+		"type": "reasoning",
+		"id":   item.ID,
 	}
 	if item.Encrypted != "" {
 		payload["encrypted_content"] = item.Encrypted
 	}
-	if summary := cleanReasoningContents(item.Summary); len(summary) > 0 {
+	if summary := cleanReasoningContents(item.Summary, ""); len(summary) > 0 {
 		payload["summary"] = summary
 	} else if item.Encrypted != "" {
 		// Build's replay schema requires a summary member when an opaque proof is
@@ -484,7 +483,9 @@ func reasoningInputItem(item responseItem) map[string]any {
 	}
 	// Omit content when it is nil/empty. Build treats content:null as a
 	// mutation of the opaque reasoning/compaction payload.
-	if content := cleanReasoningContents(item.Content); len(content) > 0 {
+	// Patch every replayed reasoning content entry to type="reasoning_text"
+	// (matching official grok-build patch_reasoning_text_types).
+	if content := cleanReasoningContents(item.Content, "reasoning_text"); len(content) > 0 {
 		payload["content"] = content
 	}
 	return payload
@@ -495,17 +496,21 @@ func reasoningInputItem(item responseItem) map[string]any {
 // do not use omitempty because they are also used for decoding upstream output;
 // assigning the structs directly here would therefore emit refusal:"" and
 // annotations:null and make an opaque reasoning item look rewritten.
-func cleanReasoningContents(contents []responseContent) []any {
+func cleanReasoningContents(contents []responseContent, forcedType string) []any {
 	if len(contents) == 0 {
 		return nil
 	}
 	cleaned := make([]any, 0, len(contents))
 	for _, content := range contents {
 		value := make(map[string]any, 4)
-		if content.Type != "" {
-			value["type"] = content.Type
+		contentType := strings.TrimSpace(content.Type)
+		if forcedType != "" {
+			contentType = forcedType
 		}
-		if content.Text != "" || content.Type == "summary_text" || content.Type == "reasoning_text" || content.Type == "output_text" {
+		if contentType != "" {
+			value["type"] = contentType
+		}
+		if content.Text != "" || contentType == "summary_text" || contentType == "reasoning_text" || contentType == "output_text" {
 			value["text"] = content.Text
 		}
 		if content.Refusal != "" {

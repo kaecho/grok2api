@@ -29,7 +29,7 @@ func TestBuildClientUsesConfiguredResponseHeaderTimeout(t *testing.T) {
 	// Go 1.27 moved the HTTP/2 switch from TLSNextProto["h2"] to the public
 	// Transport.Protocols field; accept whichever one is enabled.
 	http2Enabled := transport.Protocols != nil && transport.Protocols.HTTP2()
-	if transport.IdleConnTimeout != buildtransport.IdleConnTimeout || (!http2Enabled && transport.TLSNextProto["h2"] == nil) {
+	if transport.IdleConnTimeout != 90*time.Second || transport.IdleConnTimeout != buildtransport.IdleConnTimeout || transport.MaxIdleConnsPerHost != 128 || (!http2Enabled && transport.TLSNextProto["h2"] == nil) {
 		t.Fatalf("Build HTTP/2 health transport not configured: %#v", transport)
 	}
 }
@@ -50,6 +50,9 @@ func TestBuildEnvironmentClientPreservesEnvironmentProxyLookup(t *testing.T) {
 	}
 	if environmentTransport.Proxy == nil {
 		t.Fatal("isolated Build fallback client lost HTTP_PROXY/HTTPS_PROXY lookup")
+	}
+	if environmentTransport.IdleConnTimeout != 90*time.Second || environmentTransport.MaxIdleConnsPerHost != 128 {
+		t.Fatalf("isolated Build fallback idle pool = (timeout=%s, maxPerHost=%d), want (90s, 128)", environmentTransport.IdleConnTimeout, environmentTransport.MaxIdleConnsPerHost)
 	}
 }
 

@@ -65,6 +65,9 @@ func (a *Adapter) forwardGatewayCompactionWithPolicy(
 	upstreamRequest := request
 	upstreamRequest.Streaming = true
 	upstreamRequest.RequestIDPrefix = "xai-compact-"
+	if strings.TrimSpace(upstreamRequest.PromptCacheKey) == "" {
+		upstreamRequest.PromptCacheKey = uuid.NewString()
+	}
 	primaryBase := a.primaryBaseURL()
 	base := a.inferenceBaseForOperation(request.Credential, request.Billing, request.Method, request.Path)
 	var lastErr error
@@ -73,6 +76,7 @@ func (a *Adapter) forwardGatewayCompactionWithPolicy(
 		stage := "compaction"
 		if attempt > 1 {
 			stage = "compaction_retry"
+			upstreamRequest.TransientRetry = attempt - 1
 		}
 		attemptCtx := infraegress.WithPhysicalCallStage(ctx, stage)
 		call := a.doResponseRequest(attemptCtx, upstreamRequest, accessToken, body, base)
@@ -449,6 +453,10 @@ func gatewayCompactionStatusTransient(status int, body string) bool {
 		if strings.Contains(lower, marker) {
 			return false
 		}
+	}
+	// Cloudflare origin-TLS 525/526 are terminal (matching xai-circuit-breaker RetryPolicy::edge_client).
+	if status == 525 || status == 526 {
+		return false
 	}
 	return status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500
 }

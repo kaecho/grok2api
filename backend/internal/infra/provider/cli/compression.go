@@ -325,7 +325,12 @@ func (a *Adapter) probeSettingsZstdSupport(_ context.Context, baseURL string, cr
 	if err != nil {
 		return false, err
 	}
-	if err := a.applyHeaders(req, credential, accessToken, "", "", false); err != nil {
+	if err := a.applyHeadersWithOptions(req, credential, accessToken, "", "", buildHeaderOptions{
+		clientIdentifier: true,
+		clientMode:       true,
+		proxyUserID:      true,
+		proxyEmail:       true,
+	}); err != nil {
 		return false, err
 	}
 	resp, err := a.http.Do(req)

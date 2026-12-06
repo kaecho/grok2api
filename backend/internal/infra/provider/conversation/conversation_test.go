@@ -1732,3 +1732,85 @@ func TestConvertResponsesUsageCostTicksAndContextDetails(t *testing.T) {
 		}
 	})
 }
+
+func TestConvertResponseStreamStripsLeadingUTF8BOM(t *testing.T) {
+	t.Run("bom before event line", func(t *testing.T) {
+		// Omit JSON "type" on the first event so parsing depends on stripping the BOM before "event:".
+		stream := "\xef\xbb\xbf" + strings.Join([]string{
+			`event: response.created`,
+			`data: {"response":{"id":"resp_bom_evt","model":"grok-4.6","status":"in_progress"}}`, "",
+			`event: response.output_text.delta`,
+			`data: {"type":"response.output_text.delta","delta":"hello"}`, "",
+			`event: response.completed`,
+			`data: {"type":"response.completed","response":{"status":"completed"}}`, "", "",
+		}, "\n")
+
+		chatBytes, err := io.ReadAll(ConvertResponseStream(io.NopCloser(strings.NewReader(stream)), OperationChat))
+		if err != nil {
+			t.Fatal(err)
+		}
+		chatText := string(chatBytes)
+		if !strings.Contains(chatText, `"id":"chatcmpl_bom_evt"`) || !strings.Contains(chatText, `"model":"grok-4.6"`) || !strings.Contains(chatText, `"content":"hello"`) || !strings.Contains(chatText, "data: [DONE]") {
+			t.Fatalf("chat stream failed on BOM-prefixed event line:\n%s", chatText)
+		}
+
+		messagesBytes, err := io.ReadAll(ConvertResponseStream(io.NopCloser(strings.NewReader(stream)), OperationMessages))
+		if err != nil {
+			t.Fatal(err)
+		}
+		messagesText := string(messagesBytes)
+		if !strings.Contains(messagesText, `"id":"msg_bom_evt"`) || !strings.Contains(messagesText, `"model":"grok-4.6"`) || !strings.Contains(messagesText, `"text":"hello"`) || !strings.Contains(messagesText, "event: message_stop") {
+			t.Fatalf("messages stream failed on BOM-prefixed event line:\n%s", messagesText)
+		}
+	})
+
+	t.Run("bom before data line", func(t *testing.T) {
+		stream := "\xef\xbb\xbf" + strings.Join([]string{
+			`data: {"type":"response.output_text.delta","delta":"first "}`, "",
+			`data: {"type":"response.output_text.delta","delta":"second"}`, "",
+			`data: {"type":"response.completed","response":{"id":"resp_bom_data","model":"grok-4.6","status":"completed"}}`, "", "",
+		}, "\n")
+
+		chatBytes, err := io.ReadAll(ConvertResponseStream(io.NopCloser(strings.NewReader(stream)), OperationChat))
+		if err != nil {
+			t.Fatal(err)
+		}
+		chatText := string(chatBytes)
+		if !strings.Contains(chatText, `"content":"first "`) || !strings.Contains(chatText, `"content":"second"`) || !strings.Contains(chatText, "data: [DONE]") {
+			t.Fatalf("chat stream dropped BOM-prefixed data line:\n%s", chatText)
+		}
+
+		messagesBytes, err := io.ReadAll(ConvertResponseStream(io.NopCloser(strings.NewReader(stream)), OperationMessages))
+		if err != nil {
+			t.Fatal(err)
+		}
+		messagesText := string(messagesBytes)
+		if !strings.Contains(messagesText, `"text":"first "`) || !strings.Contains(messagesText, `"text":"second"`) || !strings.Contains(messagesText, "event: message_stop") {
+			t.Fatalf("messages stream dropped BOM-prefixed data line:\n%s", messagesText)
+		}
+	})
+
+	t.Run("consumeSSE strips BOM only on first line", func(t *testing.T) {
+		type sseRecord struct {
+			event string
+			data  string
+		}
+		var records []sseRecord
+		err := consumeSSE(strings.NewReader("\xef\xbb\xbfevent: first\r\ndata: one\r\n\r\ndata: {\"text\":\"\xef\xbb\xbftwo\"}\n\n"), func(event string, data []byte) error {
+			records = append(records, sseRecord{event: event, data: string(data)})
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(records) != 2 {
+			t.Fatalf("records = %#v, want 2", records)
+		}
+		if records[0].event != "first" || records[0].data != "one" {
+			t.Fatalf("records[0] = %#v, want event=first data=one", records[0])
+		}
+		if records[1].event != "" || records[1].data != "{\"text\":\"\xef\xbb\xbftwo\"}" {
+			t.Fatalf("records[1] = %#v, want BOM preserved on later line", records[1])
+		}
+	})
+}

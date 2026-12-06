@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -12,8 +14,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/chenyme/grok2api/backend/internal/domain/account"
 	modeldomain "github.com/chenyme/grok2api/backend/internal/domain/model"
+	"github.com/chenyme/grok2api/backend/internal/infra/config"
 	infraegress "github.com/chenyme/grok2api/backend/internal/infra/egress"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 	"github.com/chenyme/grok2api/backend/internal/infra/security"
@@ -298,27 +303,44 @@ func TestGenerateVideoPostsReferenceImagesAndPollsUntilReady(t *testing.T) {
 func TestGenerateVideoPostsSingleImageAndPollsUntilReady(t *testing.T) {
 	adapter, encrypted := newTestBuildVideoAdapter(t)
 	var createBody map[string]any
+	var createSessionID string
 	var pollCount atomic.Int32
 	adapter.http.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
 		if identity := infraegress.AccountFromContext(request.Context()); identity != "grok_build_9" {
 			t.Fatalf("egress account identity = %q", identity)
+		}
+		if request.Header.Get("User-Agent") != "xai-grok-build/0.2.99" {
+			t.Fatalf("video user agent = %q, want xai-grok-build/0.2.99", request.Header.Get("User-Agent"))
+		}
+		if request.Header.Get("x-grok-client-mode") != "" || request.Header.Get("Accept") != "" {
+			t.Fatalf("unexpected non-official video headers: mode=%q accept=%q", request.Header.Get("x-grok-client-mode"), request.Header.Get("Accept"))
+		}
+		if request.Header.Get("Accept-Encoding") != "gzip, br, deflate" {
+			t.Fatalf("Accept-Encoding = %q", request.Header.Get("Accept-Encoding"))
 		}
 		switch {
 		case request.Method == http.MethodPost && request.URL.Path == "/v1/videos/generations":
 			if request.Header.Get("Authorization") != "Bearer access-token" {
 				t.Fatalf("missing auth header: %#v", request.Header)
 			}
-			if request.Header.Get("User-Agent") != "grok-shell/0.2.99 (linux; x86_64)" {
-				t.Fatalf("Build video user agent = %q", request.Header.Get("User-Agent"))
-			}
 			if request.Header.Get("x-grok-model-override") != buildVideoModel {
 				t.Fatalf("model override = %q", request.Header.Get("x-grok-model-override"))
+			}
+			createSessionID = request.Header.Get("x-grok-session-id")
+			if _, parseErr := uuid.Parse(createSessionID); parseErr != nil {
+				t.Fatalf("create x-grok-session-id invalid UUID: %q (%v)", createSessionID, parseErr)
 			}
 			if err := json.NewDecoder(request.Body).Decode(&createBody); err != nil {
 				t.Fatal(err)
 			}
 			return jsonResponse(http.StatusOK, `{"request_id":"vid_123","status":"queued"}`, request), nil
 		case request.Method == http.MethodGet && request.URL.Path == "/v1/videos/vid_123":
+			if request.Header.Get("x-grok-session-id") != createSessionID {
+				t.Fatalf("poll x-grok-session-id = %q, want %q", request.Header.Get("x-grok-session-id"), createSessionID)
+			}
+			if request.Header.Get("x-grok-model-override") != "" {
+				t.Fatalf("poll unexpectedly sent x-grok-model-override=%q", request.Header.Get("x-grok-model-override"))
+			}
 			count := pollCount.Add(1)
 			if count == 1 {
 				return jsonResponse(http.StatusOK, `{"status":"processing","progress":40}`, request), nil
@@ -545,12 +567,15 @@ func TestGenerateVideoFailedStatusAndDownloadTrustedURL(t *testing.T) {
 		if identity := infraegress.AccountFromContext(request.Context()); identity != "grok_build_99" {
 			t.Fatalf("download egress account identity = %q", identity)
 		}
+		if request.Header.Get("User-Agent") != "xai-grok-build/0.2.99" || request.Header.Get("Accept") != "*/*" || request.Header.Get("Accept-Encoding") != "gzip, br, deflate" {
+			t.Fatalf("download headers = %#v", request.Header)
+		}
 		for _, key := range []string{
 			"Authorization", "X-XAI-Token-Auth", "x-userid",
 			"x-grok-model-override", "x-grok-session-id", "x-grok-agent-id",
 			"x-grok-conv-id", "x-grok-conv-group-id", "x-grok-req-id", "x-grok-conversation-id",
 			"x-grok-session-id-legacy", "x-grok-request-id",
-			"x-grok-client-version", "x-grok-client-identifier",
+			"x-grok-client-version", "x-grok-client-identifier", "x-grok-client-mode",
 		} {
 			if value := request.Header.Get(key); value != "" {
 				t.Fatalf("resource download must not send %s=%q", key, value)
@@ -584,6 +609,35 @@ func TestGenerateVideoFailedStatusAndDownloadTrustedURL(t *testing.T) {
 	_, _, _, err = adapter.DownloadVideo(context.Background(), account.Credential{EncryptedAccessToken: encrypted}, "https://evil.example/video.mp4")
 	if err == nil || !strings.Contains(err.Error(), "不受信任") {
 		t.Fatalf("untrusted download err = %v", err)
+	}
+
+	// Empty ClientVersion falls back to RecommendedBuildClientVersion and decodes compressed CDN bodies.
+	fallbackAdapter := NewAdapter(Config{}, nil)
+	var compressed bytes.Buffer
+	gz := gzip.NewWriter(&compressed)
+	_, _ = gz.Write([]byte("gzip-mp4-bytes"))
+	_ = gz.Close()
+	fallbackAdapter.http.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		wantUA := "xai-grok-build/" + config.RecommendedBuildClientVersion
+		if request.Header.Get("User-Agent") != wantUA || request.Header.Get("Accept") != "*/*" || request.Header.Get("Accept-Encoding") != "gzip, br, deflate" {
+			t.Fatalf("fallback download headers = %#v", request.Header)
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Header:     http.Header{"Content-Type": []string{"video/mp4"}, "Content-Encoding": []string{"gzip"}},
+			Body:       io.NopCloser(bytes.NewReader(compressed.Bytes())),
+			Request:    request,
+		}, nil
+	})
+	gzBody, gzType, _, err := fallbackAdapter.DownloadVideo(context.Background(), account.Credential{ID: 100}, assetURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = gzBody.Close() }()
+	gzData, err := io.ReadAll(gzBody)
+	if err != nil || string(gzData) != "gzip-mp4-bytes" || gzType != "video/mp4" {
+		t.Fatalf("compressed download = %q %s err=%v", gzData, gzType, err)
 	}
 }
 

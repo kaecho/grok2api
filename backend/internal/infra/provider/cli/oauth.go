@@ -109,6 +109,9 @@ func (c *oauthClient) exchange(ctx context.Context, form url.Values, fallbackRef
 	if err != nil {
 		return tokenPayload{}, err
 	}
+	if err := decodeCompressedResponse(resp); err != nil {
+		return tokenPayload{}, err
+	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
@@ -317,6 +320,9 @@ func (c *oauthClient) postForm(ctx context.Context, endpoint string, form url.Va
 	if err != nil {
 		return err
 	}
+	if err := decodeCompressedResponse(resp); err != nil {
+		return err
+	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
@@ -330,7 +336,7 @@ func (c *oauthClient) postForm(ctx context.Context, endpoint string, form url.Va
 
 func (c *oauthClient) applyCommonHeaders(req *http.Request) {
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept-Encoding", buildAcceptEncodingHeader)
 	userAgent := ""
 	if c.userAgent != nil {
 		userAgent = strings.TrimSpace(c.userAgent())

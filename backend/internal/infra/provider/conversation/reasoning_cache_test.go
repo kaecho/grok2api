@@ -116,9 +116,12 @@ func TestRememberReasoningForEnvelopePairsItemsInOrder(t *testing.T) {
 }
 
 func TestReasoningInputItemOmitsNullContent(t *testing.T) {
-	payload := reasoningInputItem(responseItem{ID: "rs-1", Type: "reasoning", Encrypted: "opaque"})
+	payload := reasoningInputItem(responseItem{ID: "rs-1", Type: "reasoning", Status: "completed", Encrypted: "opaque"})
 	if _, exists := payload["content"]; exists {
 		t.Fatalf("content must be omitted for an opaque item: %#v", payload)
+	}
+	if _, exists := payload["status"]; exists {
+		t.Fatalf("output-only status must be omitted on replayed reasoning item: %#v", payload)
 	}
 	if summary, ok := payload["summary"].([]any); !ok || len(summary) != 0 {
 		t.Fatalf("opaque reasoning must carry an empty summary array: %#v", payload)
@@ -129,6 +132,7 @@ func TestReasoningInputItemOmitsSyntheticContentFields(t *testing.T) {
 	payload := reasoningInputItem(responseItem{
 		ID:        "rs-2",
 		Type:      "reasoning",
+		Status:    "completed",
 		Encrypted: "opaque",
 		Summary:   []responseContent{{Type: "summary_text", Text: "plan"}},
 		Content:   []responseContent{{Type: "reasoning_text", Text: "detail"}},
@@ -138,7 +142,7 @@ func TestReasoningInputItemOmitsSyntheticContentFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(encoded)
-	for _, unwanted := range []string{`"content":null`, `"refusal":""`, `"annotations":null`} {
+	for _, unwanted := range []string{`"content":null`, `"refusal":""`, `"annotations":null`, `"status"`} {
 		if strings.Contains(text, unwanted) {
 			t.Fatalf("replay item contains synthetic field %s: %s", unwanted, text)
 		}
@@ -149,5 +153,47 @@ func TestReasoningInputItemOmitsSyntheticContentFields(t *testing.T) {
 	}
 	if summary := decoded["summary"].([]any)[0].(map[string]any); summary["type"] != "summary_text" || summary["text"] != "plan" {
 		t.Fatalf("summary fields were not preserved: %#v", decoded["summary"])
+	}
+	if content := decoded["content"].([]any)[0].(map[string]any); content["type"] != "reasoning_text" || content["text"] != "detail" {
+		t.Fatalf("content fields were not preserved: %#v", decoded["content"])
+	}
+}
+
+func TestReasoningInputItemStripsStatusAndPatchesReasoningTextType(t *testing.T) {
+	payload := reasoningInputItem(responseItem{
+		ID:        "rs-3",
+		Type:      "reasoning",
+		Status:    "completed",
+		Encrypted: "opaque-3",
+		Summary:   []responseContent{{Type: "summary_text", Text: "brief"}},
+		Content: []responseContent{
+			{Text: "missing type"},
+			{Type: "text", Text: "legacy type"},
+			{Type: "reasoning_text", Text: "canonical type"},
+		},
+	})
+	if _, exists := payload["status"]; exists {
+		t.Fatalf("replayed reasoning item must omit status: %#v", payload)
+	}
+	contents, ok := payload["content"].([]any)
+	if !ok || len(contents) != 3 {
+		t.Fatalf("content = %#v, want 3 items", payload["content"])
+	}
+	wantTexts := []string{"missing type", "legacy type", "canonical type"}
+	for i, wantText := range wantTexts {
+		entry, ok := contents[i].(map[string]any)
+		if !ok {
+			t.Fatalf("content[%d] = %#v, want map", i, contents[i])
+		}
+		if entry["type"] != "reasoning_text" || entry["text"] != wantText {
+			t.Fatalf("content[%d] = %#v, want type=reasoning_text text=%q", i, entry, wantText)
+		}
+	}
+	summaries, ok := payload["summary"].([]any)
+	if !ok || len(summaries) != 1 {
+		t.Fatalf("summary = %#v, want 1 item", payload["summary"])
+	}
+	if summary := summaries[0].(map[string]any); summary["type"] != "summary_text" || summary["text"] != "brief" {
+		t.Fatalf("summary[0] = %#v, want summary_text", summary)
 	}
 }

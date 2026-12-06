@@ -14,6 +14,7 @@ import (
 	"time"
 
 	settingsapp "github.com/chenyme/grok2api/backend/internal/application/settings"
+	"github.com/chenyme/grok2api/backend/internal/infra/config"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -122,6 +123,8 @@ func WithLogger(logger *slog.Logger) Option {
 	}
 }
 
+// WithUserAgent 设置显式出站 User-Agent 覆盖（主要用于单测注入）。
+// 未设置时默认使用当前运行时配置中的 ProviderBuild.UserAgent 或 grok-shell 默认 UA。
 func WithUserAgent(userAgent string) Option {
 	return func(s *Service) {
 		if trimmed := strings.TrimSpace(userAgent); trimmed != "" {
@@ -151,7 +154,6 @@ func NewService(settings SettingsStore, options ...Option) *Service {
 		settings:  settings,
 		logger:    slog.Default(),
 		now:       time.Now,
-		userAgent: "grok2api",
 		snapshot: Snapshot{
 			Status: StatusIdle,
 		},
@@ -162,6 +164,22 @@ func NewService(settings SettingsStore, options ...Option) *Service {
 		}
 	}
 	return service
+}
+
+func (s *Service) requestUserAgent() string {
+	if explicit := strings.TrimSpace(s.userAgent); explicit != "" {
+		return explicit
+	}
+	if s.settings != nil {
+		pb := s.settings.Get().Config.ProviderBuild
+		if ua := strings.TrimSpace(pb.UserAgent); ua != "" {
+			return ua
+		}
+		if ver := strings.TrimSpace(pb.ClientVersion); ver != "" {
+			return DefaultUserAgent(ver)
+		}
+	}
+	return DefaultUserAgent(config.RecommendedBuildClientVersion)
 }
 
 // DefaultUserAgent 构造指定版本对应的默认 Linux x86_64 grok-shell User-Agent。
@@ -372,7 +390,7 @@ func (s *Service) fetchEndpoint(ctx context.Context, endpoint Endpoint) (string,
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("User-Agent", s.userAgent)
+	req.Header.Set("User-Agent", s.requestUserAgent())
 	switch endpoint.Kind {
 	case EndpointNPMDistTags:
 		req.Header.Set("Accept", "application/json")

@@ -9,14 +9,14 @@ import (
 )
 
 const (
-	// IdleConnTimeout stays below the CLI proxy's observed idle-close window so
-	// an idle connection is retired before a later POST can reuse it.
-	IdleConnTimeout = 30 * time.Second
-	// HTTP2ReadIdleTimeout periodically probes an otherwise idle HTTP/2
-	// connection. Go's default is zero, which leaves half-dead pooled
-	// connections undetected until a request lands on them.
-	HTTP2ReadIdleTimeout = 20 * time.Second
-	HTTP2PingTimeout     = 10 * time.Second
+	// IdleConnTimeout aligns pooled idle connection lifetime with the official
+	// Grok Build Sampler HTTP client (pool_idle_timeout = 90s).
+	IdleConnTimeout = 90 * time.Second
+	// HTTP2ReadIdleTimeout and HTTP2PingTimeout match the official Grok Build
+	// Sampler HTTP/2 keepalive settings (15s interval / 5s timeout) so idle
+	// connections are actively probed instead of silently going stale.
+	HTTP2ReadIdleTimeout = 15 * time.Second
+	HTTP2PingTimeout     = 5 * time.Second
 )
 
 // ConfigureHTTP2Health enables active PING health checks on a Build transport.

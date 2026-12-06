@@ -20,7 +20,6 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/domain/account"
 	modeldomain "github.com/chenyme/grok2api/backend/internal/domain/model"
 	settingsdomain "github.com/chenyme/grok2api/backend/internal/domain/settings"
-	"github.com/chenyme/grok2api/backend/internal/infra/buildtransport"
 	infraegress "github.com/chenyme/grok2api/backend/internal/infra/egress"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider/conversation"
@@ -38,8 +37,15 @@ func (fn roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error)
 
 func TestBuildDirectTransportEnablesHTTP2Health(t *testing.T) {
 	transport := newBuildHTTPTransport(5 * time.Minute)
-	if transport.IdleConnTimeout != buildtransport.IdleConnTimeout {
-		t.Fatalf("idle connection timeout = %s", transport.IdleConnTimeout)
+	if transport.IdleConnTimeout != 90*time.Second {
+		t.Fatalf("idle connection timeout = %s, want 90s", transport.IdleConnTimeout)
+	}
+	if transport.DialContext == nil {
+		t.Fatal("Build direct HTTP/2 transport did not configure DialContext")
+	}
+	http1 := newBuildHTTP1Transport(5 * time.Minute)
+	if http1.DialContext == nil {
+		t.Fatal("Build direct HTTP/1.1 transport did not configure DialContext")
 	}
 	// Go 1.27 moved the HTTP/2 switch from TLSNextProto["h2"] to the public
 	// Transport.Protocols field; accept whichever one is enabled.
@@ -313,8 +319,11 @@ func TestForwardResponseMatchesGrokBuildHeadersAndPreservesReasoning(t *testing.
 		if r.Method != http.MethodPost || r.URL.Path != "/v1/responses" {
 			t.Fatalf("request = %s %s", r.Method, r.URL.Path)
 		}
-		if r.Header.Get("Authorization") != "Bearer access-token" || r.Header.Get("X-XAI-Token-Auth") != "xai-grok-cli" || r.Header.Get("x-authenticateresponse") != "authenticate-response" || r.Header.Get("x-grok-client-version") != "0.2.102" || r.Header.Get("x-grok-client-identifier") != "grok-shell" || r.Header.Get("x-grok-client-mode") != "headless" || r.Header.Get("User-Agent") != "grok-shell/0.2.102 (linux; x86_64)" {
+		if r.Header.Get("Authorization") != "Bearer access-token" || r.Header.Get("X-XAI-Token-Auth") != "xai-grok-cli" || r.Header.Get("x-authenticateresponse") != "authenticate-response" || r.Header.Get("x-grok-client-version") != "0.2.102" || r.Header.Get("x-grok-client-identifier") != "grok-shell" || r.Header.Get("x-grok-client-mode") != "interactive" || r.Header.Get("User-Agent") != "grok-shell/0.2.102 (linux; x86_64)" {
 			t.Fatalf("headers = %#v", r.Header)
+		}
+		if r.Header.Get("Accept") != "" {
+			t.Fatalf("non-streaming POST /responses unexpectedly sent Accept=%q", r.Header.Get("Accept"))
 		}
 		requestID := r.Header.Get("x-grok-req-id")
 		sessionID := r.Header.Get("x-grok-session-id")
@@ -657,7 +666,7 @@ func TestListModelsUsesOfficialMetadataHeaders(t *testing.T) {
 	}
 	adapter := NewAdapter(Config{BaseURL: "https://cli-chat-proxy.grok.com/v1", ClientVersion: "0.2.102", ClientIdentifier: "grok-shell", TokenAuth: "xai-grok-cli", UserAgent: "grok-shell/0.2.102 (linux; x86_64)"}, cipher)
 	adapter.http.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
-		if request.URL.Path != "/v1/models" || request.Header.Get("Authorization") != "Bearer access-token" || request.Header.Get("X-XAI-Token-Auth") != "xai-grok-cli" || request.Header.Get("x-grok-client-version") != "0.2.102" || request.Header.Get("x-grok-client-identifier") != "grok-shell" || request.Header.Get("x-grok-client-mode") != "headless" || request.Header.Get("User-Agent") != "grok-shell/0.2.102 (linux; x86_64)" {
+		if request.URL.Path != "/v1/models" || request.Header.Get("Authorization") != "Bearer access-token" || request.Header.Get("X-XAI-Token-Auth") != "xai-grok-cli" || request.Header.Get("x-grok-client-version") != "0.2.102" || request.Header.Get("x-grok-client-identifier") != "" || request.Header.Get("x-grok-client-mode") != "interactive" || request.Header.Get("User-Agent") != "grok-shell/0.2.102 (linux; x86_64)" || request.Header.Get("Accept") != "" || request.Header.Get("Accept-Encoding") != "gzip, br, deflate" {
 			t.Fatalf("headers = %#v", request.Header)
 		}
 		if request.Header.Get("x-userid") != "user-123" || request.Header.Get("x-email") != "user@example.com" || request.Header.Get("x-grok-user-id") != "" || request.Header.Get("x-authenticateresponse") != "" || request.Header.Get("x-grok-session-id") != "" {
@@ -788,10 +797,16 @@ func TestGetBillingUsesCreditsAndLiveSubscriptionTier(t *testing.T) {
 			if request.URL.Query().Get("format") != "credits" {
 				t.Fatalf("billing request = %s", request.URL.String())
 			}
+			if request.Header.Get("Authorization") != "Bearer access-token" || request.Header.Get("X-XAI-Token-Auth") != "xai-grok-cli" || request.Header.Get("x-userid") != "user-7" || request.Header.Get("x-email") != "" || request.Header.Get("x-grok-client-identifier") != "" || request.Header.Get("x-grok-client-version") != "0.2.102" || request.Header.Get("x-grok-client-mode") != "interactive" || request.Header.Get("User-Agent") != "grok-shell/0.2.102 (linux; x86_64)" || request.Header.Get("Accept") != "" || request.Header.Get("Accept-Encoding") != "gzip, br, deflate" {
+				t.Fatalf("billing headers = %#v", request.Header)
+			}
 			body = `{"config":{"creditUsagePercent":0,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","start":"2026-07-01T00:00:00Z","end":"2026-07-08T00:00:00Z"}}}`
 		case "/v1/user":
 			if request.URL.Query().Get("include") != "subscription" {
 				t.Fatalf("subscription request = %s", request.URL.String())
+			}
+			if request.Header.Get("Authorization") != "Bearer access-token" || request.Header.Get("X-XAI-Token-Auth") != "xai-grok-cli" || request.Header.Get("x-userid") != "" || request.Header.Get("x-email") != "" || request.Header.Get("x-grok-client-identifier") != "" || request.Header.Get("x-grok-client-version") != "0.2.102" || request.Header.Get("x-grok-client-mode") != "interactive" || request.Header.Get("User-Agent") != "grok-shell/0.2.102 (linux; x86_64)" || request.Header.Get("Accept") != "" || request.Header.Get("Accept-Encoding") != "gzip, br, deflate" {
+				t.Fatalf("subscription headers = %#v", request.Header)
 			}
 			body = `{"subscriptionTier":"SuperGrokPro"}`
 		default:
@@ -799,7 +814,7 @@ func TestGetBillingUsesCreditsAndLiveSubscriptionTier(t *testing.T) {
 		}
 		return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: request}, nil
 	})
-	billing, err := adapter.GetBilling(context.Background(), account.Credential{ID: 7, EncryptedAccessToken: encrypted})
+	billing, err := adapter.GetBilling(context.Background(), account.Credential{ID: 7, UserID: "user-7", Email: "u7@example.com", EncryptedAccessToken: encrypted})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -904,8 +919,9 @@ func TestGrokSessionIDFollowsConversationIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	parsed, err := uuid.Parse(first)
-	if err != nil || parsed.Version() != uuid.Version(8) || first != second {
-		t.Fatalf("derived sessions = %q %q, %v", first, second, err)
+	want := uuid.NewSHA1(uuid.NameSpaceOID, []byte("grok2api:session:client-conversation")).String()
+	if err != nil || parsed.Version() != uuid.Version(5) || parsed.Variant() != uuid.RFC4122 || first != second || first != want {
+		t.Fatalf("derived sessions = %q %q (want %q), %v", first, second, want, err)
 	}
 	// Never fabricate a random conv-id without a session key; it breaks xAI server affinity and keeps cached_tokens at zero.
 	generated, err := grokSessionID("")
@@ -962,7 +978,7 @@ func TestForwardResponseSupportsResourceMethodsAndQuery(t *testing.T) {
 		if request.Method != methods[next] || request.URL.Path != "/v1/responses/resp_1" || request.URL.RawQuery != "include=reasoning.encrypted_content" {
 			t.Fatalf("request = %s %s", request.Method, request.URL.RequestURI())
 		}
-		if request.Header.Get("Accept") != "application/json" || request.Header.Get("Content-Type") != "" {
+		if request.Header.Get("Accept") != "" || request.Header.Get("Content-Type") != "" {
 			t.Fatalf("headers = %#v", request.Header)
 		}
 		if request.Body != nil {
@@ -1564,5 +1580,68 @@ func TestCatalogEntryReasoningMenuAcceptsBareAndObjectEntries(t *testing.T) {
 	profile := modeldomain.NormalizeUpstreamProfile(entry.upstreamProfile())
 	if strings.Join(profile.ReasoningEfforts, ",") != "low,max,medium" || profile.DefaultReasoningEffort != "max" || profile.ContextWindow != 1234 || !profile.SupportsReasoningEffort {
 		t.Fatalf("profile = %#v", profile)
+	}
+}
+
+func TestForwardResponseStatelessGeneratesRFC4122UUIDv4SessionAndPromptCacheKey(t *testing.T) {
+	cipher, err := security.NewCipher(base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	encrypted, err := cipher.Encrypt("access-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/responses", "/responses/compact"} {
+		t.Run(path, func(t *testing.T) {
+			var sessionIDs []string
+			adapter := NewAdapter(Config{
+				BaseURL: "https://cli-chat-proxy.grok.com/v1", ClientVersion: "1.0.60",
+				ClientIdentifier: "grok-shell", TokenAuth: "xai-grok-cli", UserAgent: "grok-shell/1.0.60 (linux; x86_64)",
+			}, cipher)
+			adapter.http.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+				sessionID := request.Header.Get("x-grok-session-id")
+				parsed, parseErr := uuid.Parse(sessionID)
+				if parseErr != nil || parsed.Version() != uuid.Version(4) || parsed.Variant() != uuid.RFC4122 {
+					t.Fatalf("stateless x-grok-session-id = %q (ver=%d variant=%v err=%v), want RFC 4122 UUIDv4", sessionID, parsed.Version(), parsed.Variant(), parseErr)
+				}
+				if request.Header.Get("x-grok-conv-id") != sessionID {
+					t.Fatalf("x-grok-conv-id = %q, want %q", request.Header.Get("x-grok-conv-id"), sessionID)
+				}
+				if gotGroup := request.Header.Get("x-grok-conv-group-id"); gotGroup != grokConversationGroupID(sessionID) {
+					t.Fatalf("x-grok-conv-group-id = %q, want %q", gotGroup, grokConversationGroupID(sessionID))
+				}
+				var payload map[string]any
+				if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+					t.Fatal(err)
+				}
+				if payload["prompt_cache_key"] != sessionID {
+					t.Fatalf("body prompt_cache_key = %#v, want %q", payload["prompt_cache_key"], sessionID)
+				}
+				if _, hasTools := payload["tools"]; hasTools {
+					t.Fatalf("stateless request unexpectedly injected synthetic cache-route tools: %#v", payload["tools"])
+				}
+				sessionIDs = append(sessionIDs, sessionID)
+				return &http.Response{
+					StatusCode: http.StatusOK, Status: "200 OK",
+					Header: http.Header{"Content-Type": []string{"application/json"}},
+					Body:   io.NopCloser(strings.NewReader(`{"id":"resp_stateless","output":[]}`)), Request: request,
+				}, nil
+			})
+			for range 2 {
+				resp, err := adapter.ForwardResponse(context.Background(), provider.ResponseResourceRequest{
+					Credential: account.Credential{ID: 7, Provider: account.ProviderBuild, EncryptedAccessToken: encrypted},
+					Method:     http.MethodPost, Path: path, Model: "grok-4.5",
+					Body: []byte(`{"model":"grok-4.5","input":"hello"}`),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = resp.Body.Close()
+			}
+			if len(sessionIDs) != 2 || sessionIDs[0] == sessionIDs[1] {
+				t.Fatalf("distinct stateless calls must receive distinct UUIDv4 sessions: %#v", sessionIDs)
+			}
+		})
 	}
 }

@@ -940,7 +940,7 @@ func defaultConfig() Config {
 			VideoMaxAttempts:            999,
 			MarkBuildChatDeniedAsReauth: false,
 			PreferFreeBuild:             false,
-			AccountIsolatedConnections:  false,
+			AccountIsolatedConnections:  true,
 			SegmentedSelectorEnabled:    true,
 			SegmentedMinCandidates:      3000,
 			SegmentedWindowSize:         64,

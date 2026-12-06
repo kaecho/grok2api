@@ -181,8 +181,14 @@ func TestPerAccountDeterministicAgentIDPrecedenceAndRestartStability(t *testing.
 func TestVideoCreateSendsPerJobSessionIDAcrossPrimaryAndXAIFallback(t *testing.T) {
 	adapter, encrypted := newAlignmentTestAdapter(t, Config{})
 	adapter.SetVideoUploadIssuer(&uploadIssuerStub{url: "https://public.example/v1/media/uploads/tok", assetID: "vid_session"})
-	var primarySessionID, xaiSessionID string
+	var primarySessionID, xaiSessionID, xaiPollSessionID string
 	adapter.http.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		if request.Header.Get("User-Agent") != "xai-grok-build/1.0.60" {
+			t.Fatalf("%s %s User-Agent = %q, want xai-grok-build/1.0.60", request.Method, request.URL, request.Header.Get("User-Agent"))
+		}
+		if request.Header.Get("x-grok-client-mode") != "" || request.Header.Get("Accept") != "" {
+			t.Fatalf("%s %s unexpected video headers: mode=%q accept=%q", request.Method, request.URL, request.Header.Get("x-grok-client-mode"), request.Header.Get("Accept"))
+		}
 		if request.Method == http.MethodPost {
 			if request.URL.Host == "cli-chat-proxy.grok.com" {
 				primarySessionID = request.Header.Get("x-grok-session-id")
@@ -193,6 +199,10 @@ func TestVideoCreateSendsPerJobSessionIDAcrossPrimaryAndXAIFallback(t *testing.T
 				return jsonResponse(http.StatusOK, `{"request_id":"job_1"}`, request), nil
 			}
 		}
+		if request.Header.Get("x-grok-model-override") != "" {
+			t.Fatalf("video poll unexpectedly sent x-grok-model-override=%q", request.Header.Get("x-grok-model-override"))
+		}
+		xaiPollSessionID = request.Header.Get("x-grok-session-id")
 		return jsonResponse(http.StatusOK, `{"status":"done"}`, request), nil
 	})
 	_, err := adapter.GenerateVideo(context.Background(), provider.VideoRequest{
@@ -207,8 +217,8 @@ func TestVideoCreateSendsPerJobSessionIDAcrossPrimaryAndXAIFallback(t *testing.T
 	if _, parseErr := uuid.Parse(primarySessionID); parseErr != nil {
 		t.Fatalf("primary video x-grok-session-id invalid UUID: %q (%v)", primarySessionID, parseErr)
 	}
-	if xaiSessionID != primarySessionID {
-		t.Fatalf("XAI fallback session ID %q != primary %q", xaiSessionID, primarySessionID)
+	if xaiSessionID != primarySessionID || xaiPollSessionID != primarySessionID {
+		t.Fatalf("video session IDs mismatch: primary=%q xaiCreate=%q xaiPoll=%q", primarySessionID, xaiSessionID, xaiPollSessionID)
 	}
 }
 
@@ -636,21 +646,34 @@ func TestZstdRequestCompressionSettingsProbeSingleflightCacheAndXAIFallback(t *t
 	}
 	// Verify full cli-chat-proxy headers on /v1/settings.
 	for header, want := range map[string]string{
-		"Authorization":           "Bearer access-token",
-		"X-XAI-Token-Auth":        "xai-grok-cli",
-		"x-userid":                "user-zstd",
-		"x-email":                 "zstd@example.com",
-		"x-grok-client-version":   "1.0.60",
+		"Authorization":            "Bearer access-token",
+		"X-XAI-Token-Auth":         "xai-grok-cli",
+		"x-userid":                 "user-zstd",
+		"x-email":                  "zstd@example.com",
+		"x-grok-client-version":    "1.0.60",
 		"x-grok-client-identifier": "grok-shell",
-		"x-grok-client-mode":      "headless",
-		"User-Agent":              "grok-shell/1.0.60 (linux; x86_64)",
+		"x-grok-client-mode":       "interactive",
+		"User-Agent":               "grok-shell/1.0.60 (linux; x86_64)",
+		"Accept-Encoding":          "gzip, br, deflate",
 	} {
 		if got := settingsHeaders.Get(header); got != want {
 			t.Fatalf("/v1/settings header %s = %q, want %q", header, got, want)
 		}
 	}
-	if len(zstdBodies) != 3 || !bytes.Equal(zstdBodies[0], largeBody) {
-		t.Fatalf("zstd decoded bodies count=%d matched=%v", len(zstdBodies), len(zstdBodies) > 0 && bytes.Equal(zstdBodies[0], largeBody))
+	if got := settingsHeaders.Get("Accept"); got != "" {
+		t.Fatalf("/v1/settings unexpectedly sent Accept=%q", got)
+	}
+	if len(zstdBodies) != 3 {
+		t.Fatalf("zstd decoded bodies count=%d, want 3", len(zstdBodies))
+	}
+	var decodedFirst map[string]any
+	if err := json.Unmarshal(zstdBodies[0], &decodedFirst); err != nil {
+		t.Fatalf("unmarshal decoded zstd body: %v", err)
+	}
+	cacheKey, _ := decodedFirst["prompt_cache_key"].(string)
+	parsedKey, parseErr := uuid.Parse(cacheKey)
+	if decodedFirst["model"] != "grok-4.5" || decodedFirst["input"] != strings.Repeat("compressible-grok-build-payload-", 4096) || parseErr != nil || parsedKey.Version() != uuid.Version(4) || parsedKey.Variant() != uuid.RFC4122 {
+		t.Fatalf("decoded zstd body unexpected: model=%v key=%q (ver=%d err=%v)", decodedFirst["model"], cacheKey, parsedKey.Version(), parseErr)
 	}
 
 	// XAI 403 fallback must retain original uncompressed body bytes and never send Content-Encoding: zstd to api.x.ai.
@@ -663,8 +686,8 @@ func TestZstdRequestCompressionSettingsProbeSingleflightCacheAndXAIFallback(t *t
 		t.Fatal(err)
 	}
 	_ = fallbackResp.Body.Close()
-	if xaiContentEncoding != "" || !bytes.Equal(xaiBody, largeBody) {
-		t.Fatalf("XAI fallback encoding=%q bodyMatch=%v", xaiContentEncoding, bytes.Equal(xaiBody, largeBody))
+	if xaiContentEncoding != "" || len(zstdBodies) != 4 || !bytes.Equal(xaiBody, zstdBodies[3]) {
+		t.Fatalf("XAI fallback encoding=%q zstdCount=%d bodyMatch=%v", xaiContentEncoding, len(zstdBodies), len(zstdBodies) == 4 && bytes.Equal(xaiBody, zstdBodies[3]))
 	}
 	if settingsCalls.Load() != 1 {
 		t.Fatalf("settings cache should still be warm, calls=%d", settingsCalls.Load())

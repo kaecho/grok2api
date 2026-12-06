@@ -98,6 +98,9 @@ func ensureBuildComposerSessionIdentity(identity buildSessionIdentity, clientKey
 
 func digestUUID(source string) string {
 	digest := sha256.Sum256([]byte(source))
+	// Stamp RFC 4122 version 5 and variant bits so derived IDs are standard UUIDs.
+	digest[6] = (digest[6] & 0x0f) | 0x50
+	digest[8] = (digest[8] & 0x3f) | 0x80
 	hexID := hex.EncodeToString(digest[:16])
 	return fmt.Sprintf("%s-%s-%s-%s-%s", hexID[0:8], hexID[8:12], hexID[12:16], hexID[16:20], hexID[20:32])
 }
